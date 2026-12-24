@@ -1230,6 +1230,22 @@ debug-cargo-flake runs="8" filter="":
 debug-agent-e2e:
     nix develop --command cargo test -p posh --bin posh -- --ignored agent_forward --nocapture
 
+# Local TCP port forwarding (FDR 0023 / RFC 0017): the end-to-end tests in
+# remote/mux/forward_e2e.rs, with their measurements printed. Everything
+# between the two TCP sockets is production code — the real mux_loop (which
+# owns the -L listeners) and the real mux_peer_loop (which connects to the
+# targets) over loopback UDP, through the loadprobe impairment relay where a
+# test wants loss or an address change. Hermetic: these run in the merge gate
+# too (they are not #[ignore]d); this recipe exists for the `[forward]` line
+# the bulk test prints (keystrokes acknowledged during the transfer, the
+# slowest one, and the endpoint's status line with fwd_tx/fwd_rx/fwd_retx).
+# The agent dev-loop for forward.rs and the forward wiring in mux.rs/server.rs.
+#
+# run the port-forwarding end-to-end tests and print their measurements
+[group("debug")]
+debug-forward-e2e:
+    nix develop --command cargo test -p posh --bin posh forward -- --nocapture
+
 # Perf probe (prediction perf followups #13/#15): time the per-frame client
 # apply costs at representative sizes, in release. Runs both probes in
 # perf_probe.rs: the DumpDiff reparse + compose (Snapshot::from_term) baseline,

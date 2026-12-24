@@ -17,6 +17,7 @@ use crate::remote::agent::{AgentChannelMux, AgentClient};
 use crate::remote::caps;
 use crate::remote::channel;
 use crate::remote::datagram::{Connection, Family};
+use crate::remote::forward;
 use crate::remote::sync::{self, AgentRecord, RecordKind, HEARTBEAT_INTERVAL};
 use crate::util::{self, now_ms, Result};
 
@@ -193,8 +194,15 @@ fn parse_linger_ms(value: Option<&str>) -> u64 {
 /// window.
 pub struct MuxState {
     refs: usize,
+    /// Forward holds (FDR 0023): invocations whose `-L` listeners this
+    /// endpoint owns. A hold keeps the endpoint and its connection alive
+    /// exactly as a ref does, and is deliberately NOT a ref: it never makes
+    /// agent channels serviceable, so `posh -N -L` left running does not
+    /// expose the agent with no session attached.
+    holds: usize,
     linger_ms: u64,
-    /// `Some(deadline)` exactly while `refs == 0` (the linger window).
+    /// `Some(deadline)` exactly while `refs == 0 && holds == 0` (the linger
+    /// window).
     linger_deadline: Option<u64>,
 }
 
@@ -202,6 +210,7 @@ impl MuxState {
     pub fn new(linger_ms: u64, now: u64) -> MuxState {
         MuxState {
             refs: 0,
+            holds: 0,
             linger_ms,
             linger_deadline: Some(now.saturating_add(linger_ms.max(SPAWN_GRACE_MS))),
         }
@@ -214,16 +223,38 @@ impl MuxState {
     }
 
     /// A ref dropped (explicitly or by its IPC connection closing). Reaching
-    /// zero turns agent service off and starts the linger window from `now`.
+    /// zero turns agent service off, and starts the linger window from `now`
+    /// unless a forward hold still keeps the endpoint.
     pub fn unref(&mut self, now: u64) {
         self.refs = self.refs.saturating_sub(1);
-        if self.refs == 0 {
+        self.arm_linger_if_unclaimed(now);
+    }
+
+    /// A forward registration landed: linger cancelled, agent service
+    /// untouched.
+    pub fn add_hold(&mut self) {
+        self.holds += 1;
+        self.linger_deadline = None;
+    }
+
+    /// A forward registration ended (its IPC connection closed).
+    pub fn unhold(&mut self, now: u64) {
+        self.holds = self.holds.saturating_sub(1);
+        self.arm_linger_if_unclaimed(now);
+    }
+
+    fn arm_linger_if_unclaimed(&mut self, now: u64) {
+        if self.refs == 0 && self.holds == 0 && self.linger_deadline.is_none() {
             self.linger_deadline = Some(now.saturating_add(self.linger_ms));
         }
     }
 
     pub fn refs(&self) -> usize {
         self.refs
+    }
+
+    pub fn holds(&self) -> usize {
+        self.holds
     }
 
     /// The FDR 0014 M1 gate: agent channels are serviced iff a session ref is
@@ -338,11 +369,30 @@ pub enum MuxTag {
     /// that predates this simply keeps today's behaviour and no
     /// [`MUX_PROTO_STAMP`] generation changes.
     SessionSwitched = 11,
+    /// Client → mux (FDR 0023): listen for these `-L` forwards
+    /// ([`forward::encode_specs`]) and carry their connections. At most one
+    /// per IPC connection; the forwards live until the connection closes.
+    /// Implies a forward HOLD on the endpoint, never a session ref.
+    ///
+    /// Additive like `SessionSwitched`: a daemon that predates it skips the
+    /// tag and never acks, which the client reports as an endpoint too old
+    /// to forward. No [`MUX_PROTO_STAMP`] generation changes.
+    ForwardAdd = 12,
+    /// Mux → client: [`ForwardAck`] — every listener is bound, or none is
+    /// and the text says which address failed.
+    ForwardAck = 13,
+    /// Mux → client: one line about a forward for the user — a byte that is
+    /// 1 when the forwards are gone for good (the invocation should exit),
+    /// then UTF-8 text.
+    ForwardNotice = 14,
 }
 
 impl MuxTag {
     fn from_u8(b: u8) -> Option<MuxTag> {
         Some(match b {
+            12 => MuxTag::ForwardAdd,
+            13 => MuxTag::ForwardAck,
+            14 => MuxTag::ForwardNotice,
             0 => MuxTag::Hello,
             1 => MuxTag::HelloAck,
             2 => MuxTag::SessionRef,
@@ -693,6 +743,56 @@ enum MuxSessionVerb {
     Open(Vec<u8>),
     Msg(Vec<u8>),
     Close(Vec<u8>),
+    /// FDR 0023: the `ForwardAdd` body (the listeners live in `mux_loop`).
+    ForwardAdd(Vec<u8>),
+}
+
+/// `MuxTag::ForwardAck` payload: a status byte (0 = every listener bound,
+/// 1 = none) and UTF-8 text — the bound addresses one per line, or the error.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForwardAck {
+    pub ok: bool,
+    pub text: String,
+}
+
+impl ForwardAck {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = vec![u8::from(!self.ok)];
+        out.extend_from_slice(self.text.as_bytes());
+        out
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<ForwardAck> {
+        let (status, text) = payload.split_first()?;
+        Some(ForwardAck {
+            ok: *status == 0,
+            text: String::from_utf8_lossy(text).into_owned(),
+        })
+    }
+}
+
+/// Sends one `ForwardNotice` to the IPC connection that owns a forward, and
+/// records it in the daemon's log either way (a session invocation has no
+/// surface to show it on — FDR 0023 Limitations).
+fn send_forward_notice(conns: &mut [IpcConn], owner: u64, fatal: bool, text: &str) {
+    util::log_write(if fatal { "warn" } else { "info" }, text);
+    if let Some(c) = conns.iter_mut().find(|c| c.conn_id == owner) {
+        let mut payload = vec![u8::from(fatal)];
+        payload.extend_from_slice(text.as_bytes());
+        let _ = send_mux_frame(c, MuxTag::ForwardNotice, &payload);
+    }
+}
+
+/// What a client is told when the far end does not serve `forward` channels
+/// (RFC 0017 §7): the build it runs, when that is known.
+fn forward_unsupported_text(remote: Option<&caps::ServerIdent>) -> String {
+    match remote {
+        Some(id) => format!(
+            "the remote host runs posh {}, which does not offer TCP forwarding (it predates posh#264, or POSH_TCP_FORWARD=0 is set there)",
+            id.build()
+        ),
+        None => "the remote host does not offer TCP forwarding".to_string(),
+    }
 }
 
 /// One accepted IPC connection: framing reassembly plus the per-conn
@@ -704,6 +804,9 @@ struct IpcConn {
     read_buf: MuxFrameBuffer,
     hello_ok: bool,
     holds_ref: bool,
+    /// FDR 0023: this conn registered `-L` forwards and holds the endpoint
+    /// for them (`MuxState::add_hold`); released when the conn closes.
+    holds_forwards: bool,
     conn_id: u64,
     session: Option<IpcSession>,
     /// The client pid its `Hello` reported — attribution for the posh#161
@@ -718,6 +821,7 @@ impl IpcConn {
             read_buf: MuxFrameBuffer::default(),
             hello_ok: false,
             holds_ref: false,
+            holds_forwards: false,
             conn_id,
             session: None,
             peer_pid: None,
@@ -750,6 +854,10 @@ struct MuxStatusCtx<'a> {
     /// which is how "my terminals asked for mux sessions but none ride"
     /// reads from `mux ls` alone.
     session_channels: usize,
+    /// FDR 0023: `-L` listeners this daemon owns, and the forward stream
+    /// engine's counters (open connections, bytes each way).
+    forwards: usize,
+    forward_stats: forward::ForwardStats,
 }
 
 /// The `MuxStatus` one-liner (FDR 0007 dump surface): the daemon's OWN
@@ -765,7 +873,13 @@ struct MuxStatusCtx<'a> {
 /// agent forwarding even possible here".
 fn status_line(ctx: &MuxStatusCtx, state: &MuxState) -> String {
     format!(
-        "mux {key}: self={slf} state={cs} peer={peer} remote={remote} heard={heard}ms channels={ch} session_channels={sess} agent={agent} refs={refs} linger={linger} cwnd={cwnd} cuts={cuts} streak_hwm={hwm}",
+        "mux {key}: self={slf} state={cs} peer={peer} remote={remote} heard={heard}ms channels={ch} session_channels={sess} agent={agent} refs={refs} linger={linger} cwnd={cwnd} cuts={cuts} streak_hwm={hwm} holds={holds} forwards={fwd} fwd_channels={fwd_ch} fwd_tx={fwd_tx} fwd_rx={fwd_rx} fwd_retx={fwd_retx}",
+        holds = state.holds(),
+        fwd = ctx.forwards,
+        fwd_ch = ctx.forward_stats.channels,
+        fwd_tx = ctx.forward_stats.tx_bytes,
+        fwd_rx = ctx.forward_stats.rx_bytes,
+        fwd_retx = ctx.forward_stats.retx_bytes,
         key = ctx.key,
         slf = env!("POSH_BUILD"),
         cs = ctx.conn_state.label(),
@@ -915,10 +1029,17 @@ fn process_ipc_conn(
                     .unwrap_or_default();
                 verbs.push(MuxSessionVerb::Close(payload));
             }
+            MuxTag::ForwardAdd => {
+                if !conn.hello_ok {
+                    return false;
+                }
+                verbs.push(MuxSessionVerb::ForwardAdd(frame.payload));
+            }
             // Mux → client verbs arriving FROM a peer: ignore, keep the conn.
             MuxTag::HelloAck | MuxTag::StatusReply | MuxTag::RefAck
             | MuxTag::SessionOpenAck | MuxTag::SessionFrame
-            | MuxTag::SessionSwitched => {}
+            | MuxTag::SessionSwitched | MuxTag::ForwardAck
+            | MuxTag::ForwardNotice => {}
         }
     }
     open
@@ -931,9 +1052,10 @@ fn log_ref_change(action: &str, pid: Option<u32>, state: &MuxState) {
     util::log_write(
         "info",
         &format!(
-            "refs {action} (pid={}): refs={} linger={}",
+            "refs {action} (pid={}): refs={} holds={} linger={}",
             pid.map_or_else(|| "?".to_string(), |p| p.to_string()),
             state.refs(),
+            state.holds(),
             if state.lingering() { "armed" } else { "off" }
         ),
     );
@@ -958,6 +1080,10 @@ fn drop_ipc_conn(conn: &IpcConn, state: &mut MuxState, now: u64) {
     if conn.holds_ref {
         state.unref(now);
         log_ref_change("-conn-drop", conn.peer_pid, state);
+    }
+    if conn.holds_forwards {
+        state.unhold(now);
+        log_ref_change("-forward-hold", conn.peer_pid, state);
     }
 }
 
@@ -1412,10 +1538,18 @@ fn heartbeat_message(request_ident: bool) -> Vec<u8> {
     sync::ClientMessage {
         flags: 0,
         caps: if request_ident {
-            vec![caps::Cap {
-                id: caps::CAP_SERVER_IDENT,
-                payload: vec![],
-            }]
+            // RFC 0017 §7: the forwarding question rides wherever the ident
+            // request does, so the one answering frame settles both.
+            vec![
+                caps::Cap {
+                    id: caps::CAP_SERVER_IDENT,
+                    payload: vec![],
+                },
+                caps::Cap {
+                    id: caps::CAP_TCP_FORWARD,
+                    payload: vec![],
+                },
+            ]
         } else {
             Vec::new()
         },
@@ -1465,6 +1599,18 @@ fn mux_loop(
     let mut assembly = sync::FragmentAssembly::new();
     let mut agent_mux = AgentChannelMux::new_client();
     let mut proxy = agent_source.map(|s| AgentClient::new(s.to_path_buf()));
+    // FDR 0023 / RFC 0017: the `-L` listeners this daemon owns for its
+    // invocations, the forward stream engine, and the accepted TCP sockets.
+    // The listeners outlive a wire reconnect; the engine and the sockets do
+    // not (RFC 0017 §8). `remote_forward` is what the far end said about
+    // serving the kind — `None` until its ident frame arrives, and again
+    // after a dead-wire verdict; nothing is accepted while it is not
+    // `Some(true)`, so connections wait in the listen queue meanwhile.
+    let mut fwd_mux = forward::ForwardMux::new_client();
+    let mut fwd_pump = forward::ForwardPump::new();
+    let mut listeners: Vec<forward::ForwardListener> = Vec::new();
+    let mut remote_forward: Option<bool> = None;
+    let mut notices: Vec<forward::ForwardNotice> = Vec::new();
     let mut state = MuxState::new(linger_ms, now_ms());
     let mut conns: Vec<IpcConn> = Vec::new();
     // M2 session channels: the wire allocator (ordinal 1 = SESSION_CHANNEL,
@@ -1556,6 +1702,11 @@ fn mux_loop(
         if let Some(d) = agent_mux.next_deadline(conn.rto()) {
             deadline = deadline.min(d.max(now));
         }
+        if reconnect.is_none() {
+            if let Some(d) = fwd_mux.next_deadline(conn.rto()) {
+                deadline = deadline.min(d.max(now));
+            }
+        }
         for c in &conns {
             if let Some(s) = &c.session {
                 if !s.confirmed {
@@ -1584,6 +1735,19 @@ fn mux_loop(
         if let Some(p) = proxy.as_ref() {
             fds.extend_from_slice(&p.pollfds());
         }
+        // Forwarding listeners, then the forwarded sockets. The listeners
+        // are polled only while a wire that serves `forward` channels is up:
+        // otherwise a connection waits in the kernel's listen queue, which a
+        // browser rides out, instead of being accepted and dropped.
+        let listen_base = fds.len();
+        let accepting = reconnect.is_none() && remote_forward == Some(true);
+        if accepting {
+            for l in &listeners {
+                fds.push(util::pollfd(l.listener.as_raw_fd(), libc::POLLIN));
+            }
+        }
+        let pump_base = fds.len();
+        fds.extend_from_slice(&fwd_pump.pollfds(&fwd_mux));
 
         match util::poll(&mut fds, timeout) {
             Ok(_) => {}
@@ -1618,8 +1782,7 @@ fn mux_loop(
                         let Some(assembled) = assembly.add(frag) else {
                             continue;
                         };
-                        let Some((chan, message)) =
-                            channel::open_any_instruction(true, &assembled)
+                        let Some((chan, message)) = channel::open_mux_instruction(&assembled)
                         else {
                             util::log_write(
                                 "warn",
@@ -1633,6 +1796,16 @@ fn mux_loop(
                             recv_err_logged = false;
                             util::log_write("info", "mux wire recv recovered");
                         }
+                        if chan.kind() == channel::KIND_FORWARD {
+                            // RFC 0017: the far end's half of a forwarded
+                            // TCP connection. A FAIL (the target refused)
+                            // ends that one connection and becomes a notice
+                            // for the invocation that owns the forward.
+                            let events =
+                                fwd_mux.on_instruction(chan, message, now_ms(), conn.rto());
+                            notices.extend(fwd_pump.on_events(&events));
+                            continue;
+                        }
                         if chan.kind() != channel::KIND_AGENT {
                             // RFC 0013 §3: the remote answers our heartbeat
                             // ident request with an Empty frame on the
@@ -1645,13 +1818,27 @@ fn mux_loop(
                                     {
                                         if let Ok(id) = caps::decode_server_ident(&cap.payload)
                                         {
+                                            // RFC 0017 §7: the frame that
+                                            // carries the identity also
+                                            // says whether the far end
+                                            // serves `forward` channels.
+                                            let serves = caps::find(
+                                                &f.caps,
+                                                caps::CAP_TCP_FORWARD,
+                                            )
+                                            .is_some_and(|c| {
+                                                c.payload.first()
+                                                    == Some(&caps::TCP_FORWARD_VERSION)
+                                            });
                                             util::log_write(
                                                 "info",
                                                 &format!(
-                                                    "remote endpoint: posh {}",
-                                                    id.build()
+                                                    "remote endpoint: posh {} tcp_forward={}",
+                                                    id.build(),
+                                                    if serves { "yes" } else { "no" }
                                                 ),
                                             );
+                                            remote_forward = Some(serves);
                                             remote_ident = Some(id);
                                         }
                                     }
@@ -1841,12 +2028,37 @@ fn mux_loop(
 
         // Local-agent reply bytes onto the per-channel outboxes (one
         // signalled fd drives the whole sweep, as in the sibling loops).
-        if (agent_base..fds.len())
+        if (agent_base..listen_base)
             .any(|i| fds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0)
         {
             if let Some(p) = proxy.as_mut() {
                 agent_mux.queue_records(&p.read_channels());
             }
+        }
+
+        // Forwards (FDR 0023). A far end that turned out not to serve the
+        // kind ends every forward, and says why; otherwise new connections
+        // are accepted (each opens a channel) and one pass moves bytes
+        // between the accepted sockets and their streams.
+        if remote_forward == Some(false) && !listeners.is_empty() {
+            let text = forward_unsupported_text(remote_ident.as_ref());
+            let mut owners: Vec<u64> = listeners.iter().map(|l| l.owner).collect();
+            owners.dedup();
+            listeners.clear();
+            for owner in owners {
+                send_forward_notice(&mut conns, owner, true, &text);
+            }
+        }
+        if accepting
+            && (listen_base..pump_base).any(|i| fds[i].revents & libc::POLLIN != 0)
+        {
+            forward::accept_pending(&listeners, &mut fwd_mux, &mut fwd_pump);
+        }
+        if reconnect.is_none() {
+            fwd_pump.service(&mut fwd_mux, &fds[pump_base..]);
+        }
+        for n in notices.drain(..) {
+            send_forward_notice(&mut conns, n.owner, false, &n.text);
         }
 
         // IPC traffic on the polled prefix; walk backwards so removal is
@@ -1865,6 +2077,8 @@ fn mux_loop(
             congestion: agent_mux.congestion_summary(),
             remote_ident: remote_ident.as_ref(),
             session_channels: conns.iter().filter(|c| c.session.is_some()).count(),
+            forwards: listeners.len(),
+            forward_stats: fwd_mux.stats(),
         };
         // The FDR 0007 on-demand dump, mux-daemon shape: the same line
         // `posh mux ls` reports, appended to the daemon's own log. NOTE:
@@ -1892,6 +2106,20 @@ fn mux_loop(
                         sends: 0,
                         last_send: None,
                     });
+                }
+                // A departing conn takes its forwards with it: the listeners
+                // close and every connection through them is aborted.
+                if dead.holds_forwards {
+                    listeners.retain(|l| {
+                        if l.owner == dead.conn_id {
+                            util::log_write(
+                                "info",
+                                &format!("forward {} closed (its invocation ended)", l.spec.bind_label()),
+                            );
+                        }
+                        l.owner != dead.conn_id
+                    });
+                    fwd_pump.drop_owner(dead.conn_id, &mut fwd_mux);
                 }
                 let was_serviceable = state.serviceable();
                 drop_ipc_conn(&dead, &mut state, now);
@@ -1982,6 +2210,54 @@ fn mux_loop(
                             }
                         }
                     }
+                    MuxSessionVerb::ForwardAdd(payload) => {
+                        // FDR 0023: bind every listener or none, and answer
+                        // at once — the bind result is local, so a missing
+                        // ack can only mean a daemon too old to know the
+                        // verb. A far end that does not serve the kind is
+                        // refused here when already known, and by a fatal
+                        // notice later when it is learned.
+                        let bound = match forward::decode_specs(&payload) {
+                            None => Err("malformed forward request".to_string()),
+                            Some(_) if conns[i].holds_forwards => {
+                                Err("this invocation already registered its forwards".to_string())
+                            }
+                            Some(_) if remote_forward == Some(false) => {
+                                Err(forward_unsupported_text(remote_ident.as_ref()))
+                            }
+                            Some(specs) => forward::bind_all(&specs, conns[i].conn_id),
+                        };
+                        let ack = match bound {
+                            Ok(bound) => {
+                                let mut text = String::new();
+                                for l in &bound {
+                                    util::log_write(
+                                        "info",
+                                        &format!(
+                                            "forward {} -> {} set up (pid={})",
+                                            l.spec.bind_label(),
+                                            l.spec.target_label(),
+                                            conns[i]
+                                                .peer_pid
+                                                .map_or_else(|| "?".to_string(), |p| p.to_string()),
+                                        ),
+                                    );
+                                    text.push_str(&l.spec.bind_label());
+                                    text.push('\n');
+                                }
+                                listeners.extend(bound);
+                                conns[i].holds_forwards = true;
+                                state.add_hold();
+                                log_ref_change("+forward-hold", conns[i].peer_pid, &state);
+                                ForwardAck { ok: true, text }
+                            }
+                            Err(text) => {
+                                util::log_write("warn", &format!("forward request refused: {text}"));
+                                ForwardAck { ok: false, text }
+                            }
+                        };
+                        let _ = send_mux_frame(&mut conns[i], MuxTag::ForwardAck, &ack.encode());
+                    }
                     MuxSessionVerb::Close(payload) => {
                         if let Some(s) = conns[i].session.take() {
                             routes.remove(&s.chan);
@@ -2038,6 +2314,19 @@ fn mux_loop(
             );
             let _ = close_agent_channels(&mut proxy);
             agent_mux = AgentChannelMux::new_client();
+            // RFC 0017 §8: forwarded connections do not survive a rebuilt
+            // transport — their far halves died with the old remote. The
+            // LISTENERS stay, unpolled until the new far end has said it
+            // serves the kind, so a connection made meanwhile simply waits.
+            if fwd_pump.len() > 0 {
+                util::log_write(
+                    "info",
+                    &format!("{} forwarded connection(s) closed with the dead wire", fwd_pump.len()),
+                );
+            }
+            fwd_pump.close_all();
+            fwd_mux = forward::ForwardMux::new_client();
+            remote_forward = None;
             fragmenter = sync::Fragmenter::new();
             assembly = sync::FragmentAssembly::new();
             routes.clear();
@@ -2219,6 +2508,15 @@ fn mux_loop(
         for (chan, payload) in
             crate::remote::agent::iteration_sends(session, Some(&mut agent_mux), now, conn.rto())
         {
+            let wire = channel::seal_on(true, chan, &payload);
+            for frag in fragmenter.make_fragments(&wire, sync::FRAGMENT_CONTENTS_MAX) {
+                let _ = conn.send(&frag.to_bytes());
+            }
+        }
+        // Forward data last, bounded per drain (RFC 0017 §4.4): session
+        // messages went out above as they arrived, so a transfer never sits
+        // in front of a keystroke for more than one drain.
+        for (chan, payload) in fwd_mux.outgoing(now, conn.rto()) {
             let wire = channel::seal_on(true, chan, &payload);
             for frag in fragmenter.make_fragments(&wire, sync::FRAGMENT_CONTENTS_MAX) {
                 let _ = conn.send(&frag.to_bytes());
@@ -2558,9 +2856,24 @@ fn ensure_mux_conn(
     spawn: &mut dyn FnMut(&str) -> Result<MuxSpawn>,
     hello_timeout: std::time::Duration,
 ) -> Result<MuxHandle> {
+    let (stream, buf, ack) = connect_matching(dir, key, spawn, hello_timeout)?;
+    claim_ref(stream, buf, ack, hello_timeout)
+}
+
+/// Connect-or-spawn + hello against the endpoint for `key`, on a stamp this
+/// build speaks: the shared front half of claiming a session ref
+/// ([`ensure_mux_conn`]) and of registering forwards
+/// ([`ensure_forwards_conn`]). A stamp mismatch retries once on the
+/// `<key>.<ver>` variant socket (RFC 0011 §6).
+fn connect_matching(
+    dir: &Path,
+    key: &str,
+    spawn: &mut dyn FnMut(&str) -> Result<MuxSpawn>,
+    hello_timeout: std::time::Duration,
+) -> Result<(UnixStream, MuxFrameBuffer, MuxHelloAck)> {
     let (stream, buf, ack) = connect_and_hello(dir, key, spawn, hello_timeout)?;
     if ack.stamp == MUX_PROTO_STAMP {
-        return claim_ref(stream, buf, ack, hello_timeout);
+        return Ok((stream, buf, ack));
     }
     // RFC 0011 §6: never negotiate down. The endpoint told us ITS stamp; we
     // start a fresh daemon on the variant socket and let the old one drain.
@@ -2579,7 +2892,163 @@ fn ensure_mux_conn(
             ack.stamp
         )));
     }
-    claim_ref(stream, buf, ack, hello_timeout)
+    Ok((stream, buf, ack))
+}
+
+// ---------------------------------------------------------------------------
+// The client half of forwarding (FDR 0023): register an invocation's `-L`
+// forwards with the destination's endpoint and hold them.
+
+/// How long the client waits for the daemon's `ForwardAck`. The daemon
+/// answers from its own bind results, without the wire, so anything slower
+/// than this is a daemon that does not know the verb.
+const FORWARD_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// An invocation's live `-L` forwards: the IPC connection whose lifetime IS
+/// theirs. Dropping it (or the process dying) closes the listeners and
+/// aborts their connections — no release verb, as with a session ref.
+pub struct ForwardHandle {
+    conn: UnixStream,
+    buf: MuxFrameBuffer,
+}
+
+/// What a [`ForwardHandle`] hears from its endpoint.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ForwardEvent {
+    /// A line for the user. `fatal`: the forwards are gone for good.
+    Notice { fatal: bool, text: String },
+    /// The endpoint went away, and the forwards with it.
+    EndpointGone,
+}
+
+impl ForwardHandle {
+    /// Blocks until the endpoint says something, the endpoint goes away, or
+    /// `timeout` passes (`None`). The `-N` loop wakes on the timeout to
+    /// check for its own termination signal.
+    pub fn next_event(&mut self, timeout: std::time::Duration) -> Option<ForwardEvent> {
+        use std::io::Read;
+        let _ = self.conn.set_read_timeout(Some(timeout));
+        loop {
+            match self.buf.next() {
+                Ok(Some(frame)) if frame.tag == MuxTag::ForwardNotice => {
+                    let (fatal, text) = frame.payload.split_first()?;
+                    return Some(ForwardEvent::Notice {
+                        fatal: *fatal != 0,
+                        text: String::from_utf8_lossy(text).into_owned(),
+                    });
+                }
+                Ok(Some(_)) => continue,
+                Ok(None) => {}
+                Err(_) => return Some(ForwardEvent::EndpointGone),
+            }
+            let mut tmp = [0u8; 512];
+            match self.conn.read(&mut tmp) {
+                Ok(0) => return Some(ForwardEvent::EndpointGone),
+                Ok(n) => self.buf.feed(&tmp[..n]),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    return None
+                }
+                Err(_) => return Some(ForwardEvent::EndpointGone),
+            }
+        }
+    }
+}
+
+/// Ensure the endpoint for `req.dest` and have it listen for `specs`,
+/// returning the handle that holds them. All or nothing: one address that
+/// cannot be bound means no forwards and an `Err` naming it. Unlike
+/// [`ensure_mux`] this claims no session ref — a forward keeps the
+/// endpoint's connection, never its agent service (FDR 0023).
+pub fn ensure_forwards(req: EndpointRequest, specs: &[forward::ForwardSpec]) -> Result<ForwardHandle> {
+    let EndpointRequest {
+        dest,
+        family,
+        port_range,
+        agent_source,
+        seed,
+    } = req;
+    let (user, host) = split_dest(&dest);
+    let key = dest_key(user, host, family, port_range.as_deref());
+    let dir = mux_dir()?;
+    let mut seed = seed;
+    let mut spawn = |k: &str| {
+        run_daemon(
+            k,
+            EndpointRequest {
+                dest: dest.clone(),
+                family,
+                port_range: port_range.clone(),
+                agent_source: agent_source.clone(),
+                seed: seed.take(),
+            },
+        )
+    };
+    ensure_forwards_conn(&dir, &key, &mut spawn, HELLO_TIMEOUT, FORWARD_ACK_TIMEOUT, specs)
+}
+
+/// The seam behind [`ensure_forwards`], testable in-process like
+/// [`ensure_mux_conn`].
+fn ensure_forwards_conn(
+    dir: &Path,
+    key: &str,
+    spawn: &mut dyn FnMut(&str) -> Result<MuxSpawn>,
+    hello_timeout: std::time::Duration,
+    ack_timeout: std::time::Duration,
+    specs: &[forward::ForwardSpec],
+) -> Result<ForwardHandle> {
+    use std::io::Write;
+    let (mut stream, mut buf, ack) = connect_matching(dir, key, spawn, hello_timeout)?;
+    stream.write_all(&encode_mux_frame(
+        MuxTag::ForwardAdd,
+        &forward::encode_specs(specs),
+    ))?;
+    let frame = await_frame(&mut stream, &mut buf, ack_timeout, MuxTag::ForwardAck)
+        .map_err(|e| {
+            util::Error::Msg(format!(
+                "the running mux endpoint {} did not answer the forward request ({e}); \
+                 an endpoint started by an older posh cannot forward — it exits about a \
+                 minute after its last session ends, then retry",
+                ack.key
+            ))
+        })?;
+    let reply = ForwardAck::decode(&frame.payload)
+        .ok_or_else(|| util::Error::from("malformed forward ack"))?;
+    if !reply.ok {
+        return Err(util::Error::Msg(reply.text));
+    }
+    Ok(ForwardHandle { conn: stream, buf })
+}
+
+/// The cold first connect for a FOREGROUND invocation with no terminal
+/// takeover (the forward setup, which runs before any takeover): when the
+/// endpoint socket for `dest` is not connectable, run its bootstrap ssh here
+/// — stdin and stderr are the user's, so a host-key or password prompt is
+/// answered — and return the report to seed the daemon with. `None` when an
+/// endpoint already answers. The [`seed_cold_endpoint`] of the plain path.
+pub fn seed_cold_endpoint_foreground(
+    dest: &str,
+    family: Family,
+    port_range: Option<&str>,
+) -> Result<Option<SeededEndpoint>> {
+    let (user, host) = split_dest(dest);
+    let key = dest_key(user, host, family, port_range);
+    if UnixStream::connect(mux_socket_path(&key)?).is_ok() {
+        return Ok(None);
+    }
+    let opts = seed_ssh_options(
+        family,
+        port_range.map(str::to_string),
+        crate::remote::sshwrap::shared_control_path(),
+    );
+    let (host, port, key) = crate::remote::sshwrap::bootstrap(dest, &agent_tail(), &opts, None)?;
+    Ok(Some(SeededEndpoint { host, port, key }))
 }
 
 /// One connect-or-spawn + hello round for a single socket name. A failed
@@ -2983,6 +3452,11 @@ pub(crate) fn hostname() -> String {
     }
 }
 
+/// FDR 0023's end-to-end tests: the real daemon loop and the real remote
+/// peer loop over loopback UDP, with TCP on both sides.
+#[cfg(test)]
+mod forward_e2e;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3277,6 +3751,8 @@ mod tests {
             congestion: (262_144, 0, 0),
             remote_ident: None,
             session_channels: 0,
+            forwards: 0,
+            forward_stats: forward::ForwardStats::default(),
         }
     }
 
@@ -4674,13 +5150,19 @@ mod tests {
     /// `MUX_PROTO_STAMP` bump": a build that does not know a tag SKIPS it
     /// and keeps parsing. Tag 11 is `SessionSwitched` in THIS build; a build
     /// that predates it saw `from_u8(11) == None` and took exactly the skip
-    /// path tag 12 takes here, so adding the verb is additive rather than a
+    /// path tag 15 takes here, so adding the verb is additive rather than a
     /// generation change. Pinned for the tag itself rather than inherited
-    /// from the generic unknown-tag test.
+    /// from the generic unknown-tag test. The FDR 0023 forward verbs (12 to
+    /// 14) were added the same way and rest on the same contract; what a
+    /// client then sees from a daemon that skips `ForwardAdd` is pinned by
+    /// `forward_e2e::an_endpoint_too_old_to_forward_is_named_not_waited_on`.
     #[test]
     fn the_switched_tag_is_additive_and_an_unknown_one_is_still_skipped() {
         assert_eq!(MuxTag::from_u8(11), Some(MuxTag::SessionSwitched));
-        assert_eq!(MuxTag::from_u8(12), None, "the next tag is still unassigned");
+        assert_eq!(MuxTag::from_u8(12), Some(MuxTag::ForwardAdd));
+        assert_eq!(MuxTag::from_u8(13), Some(MuxTag::ForwardAck));
+        assert_eq!(MuxTag::from_u8(14), Some(MuxTag::ForwardNotice));
+        assert_eq!(MuxTag::from_u8(15), None, "the next tag is still unassigned");
         let mut buf = MuxFrameBuffer::default();
         buf.feed(&encode_mux_frame(
             MuxTag::SessionFrame,
@@ -4689,7 +5171,7 @@ mod tests {
         // A SessionSwitched frame between two frames a predating build DOES
         // know: it skips the middle one and parses both neighbours.
         buf.feed(&encode_mux_frame(MuxTag::SessionSwitched, b"default/y"));
-        buf.feed(&[12, 2, 0, 0, 0, 1, 2]); // an unassigned tag
+        buf.feed(&[15, 2, 0, 0, 0, 1, 2]); // an unassigned tag
         buf.feed(&encode_mux_frame(
             MuxTag::SessionFrame,
             &encode_session_frame(7, b"after"),

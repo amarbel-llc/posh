@@ -99,6 +99,17 @@ non-interactive PATH.
 	_agent/sock_ ownership) and closes; the host's *posh list* reads
 	it as the remote-endpoints section.
 
+	The same peer serves local TCP port forwarding (*posh -L*, FDR 0023):
+	each forwarded connection arrives as an RFC 0017 *forward* channel
+	naming a host and a port, and the peer connects there *from this
+	host*, as the user who started it, and carries the bytes. A target it
+	cannot reach fails that one connection with the reason. The forwarded
+	connections end with the peer. Its identity answer tells the client
+	that it serves forwarding (capability _TCP_FORWARD_), and its status
+	line and log report _tcp_forward=_, the open connections
+	(_fwd_channels=_) and the bytes carried. _$POSH_TCP_FORWARD_ turns it
+	off.
+
 	*--client-id* _ID_ is required: it is the client-host identity the
 	election reports and the socket is named after, restricted to
 	letters, digits, dot, underscore, and dash (the client sends its
@@ -157,6 +168,18 @@ _POSH_AGENT_EXPORT_
 	same path into its own environment unconditionally (it owns the
 	endpoint), so the sessions it creates for M2 session channels are born
 	on it too.
+
+_POSH_TCP_FORWARD_
+	Whether this host serves TCP port forwarding (*posh -L*, FDR 0023),
+	default ON. Set to *0* (or *false*, *off*, *no*) in the environment
+	the *mux*/*agent* peer starts in (what a non-interactive *ssh*
+	command sees on this host) to refuse it: the peer then does not
+	advertise forwarding, the client reports that this host does not
+	offer it, and any forwarded connection attempted anyway is failed
+	with a reason that names this variable. It is the host's switch for
+	an account whose outbound connections should not be this easy to
+	make. Read when the peer starts, so it takes effect at the client's
+	next connect or reconnect, with no reinstall.
 
 _POSH_ESCAPE_CMD_
 	The command a palette *Push shell* runs as a new session (FDR 0020), or

@@ -403,8 +403,8 @@ impl PeerChannel {
 /// terminating signal; session daemons survive both (a dropped link is a
 /// detach, never a kill).
 pub(crate) fn mux_peer_loop(
-    mut conn: Connection,
-    mut endpoint: crate::remote::agent::AgentEndpoint,
+    conn: Connection,
+    endpoint: crate::remote::agent::AgentEndpoint,
     peer_timeout: u64,
     // The peer-silence window after which agent service fast-fails
     // (`AGENT_PEER_ACTIVE` in production; compressed by tests so the
@@ -412,12 +412,40 @@ pub(crate) fn mux_peer_loop(
     agent_active_window: u64,
     connect_daemon: &mut dyn FnMut(&str) -> Result<std::os::unix::net::UnixStream>,
 ) {
+    mux_peer_loop_with(
+        conn,
+        endpoint,
+        peer_timeout,
+        agent_active_window,
+        connect_daemon,
+        crate::remote::forward::server_enabled(),
+    )
+}
+
+/// [`mux_peer_loop`] with the host's TCP-forwarding switch passed in
+/// (`POSH_TCP_FORWARD`, FDR 0023) rather than read from the environment, so
+/// tests can run a refusing peer beside a serving one in one process.
+pub(crate) fn mux_peer_loop_with(
+    mut conn: Connection,
+    mut endpoint: crate::remote::agent::AgentEndpoint,
+    peer_timeout: u64,
+    agent_active_window: u64,
+    connect_daemon: &mut dyn FnMut(&str) -> Result<std::os::unix::net::UnixStream>,
+    forward_enabled: bool,
+) {
+    use crate::remote::forward::{self, FwdEvent};
     use crate::session::ipc;
     use std::os::fd::AsRawFd as _;
 
     let mut fragmenter = Fragmenter::new();
     let mut assembly = FragmentAssembly::new();
     let mut agent_mux = crate::remote::agent::AgentChannelMux::new_server();
+    // RFC 0017 forward channels (FDR 0023): the stream engine, the TCP
+    // sockets toward the targets, and the off-loop connector. A channel
+    // dies with this process — nothing here survives a rebuilt transport.
+    let mut fwd_mux = forward::ForwardMux::new_server(forward_enabled);
+    let mut fwd_pump = forward::ForwardPump::new();
+    let mut fwd_connector = forward::ForwardConnector::new();
     let mut channels: Vec<PeerChannel> = Vec::new();
     let mut last_heard = now_ms();
     let mut session_discard_logged = false;
@@ -447,7 +475,7 @@ pub(crate) fn mux_peer_loop(
             util::log_write(
                 "status",
                 &format!(
-                    "agent-only: peer={} heard={heard_age}ms agent_channels={} opened_total={} owns_agent_sock={} session_channels={} session_frames={}",
+                    "agent-only: peer={} heard={heard_age}ms agent_channels={} opened_total={} owns_agent_sock={} session_channels={} session_frames={} {}",
                     conn.remote()
                         .map_or_else(|| "none".to_string(), |a| a.to_string()),
                     d.live_channels,
@@ -455,6 +483,7 @@ pub(crate) fn mux_peer_loop(
                     d.symlink_ok,
                     channels.len(),
                     session_frames_forwarded(&channels),
+                    forward_status(forward_enabled, &fwd_mux),
                 ),
             );
         }
@@ -499,6 +528,13 @@ pub(crate) fn mux_peer_loop(
         if let Some(d) = agent_mux.next_deadline(conn.rto()) {
             deadline = deadline.min(d.max(now));
         }
+        if let Some(d) = fwd_mux.next_deadline(conn.rto()) {
+            deadline = deadline.min(d.max(now));
+        }
+        if fwd_connector.pending() > 0 {
+            // A finished connect has no fd to wake the poll.
+            deadline = deadline.min(now + FORWARD_CONNECT_POLL_MS);
+        }
         for ch in &channels {
             if let PeerChannel::Linked(b) = ch {
                 if b.daemon.held.is_held() {
@@ -539,6 +575,9 @@ pub(crate) fn mux_peer_loop(
         if let Some(l) = endpoint.status_listener() {
             fds.push(util::pollfd(l.as_raw_fd(), libc::POLLIN));
         }
+        // Forwarded TCP sockets (RFC 0017), after everything indexed above.
+        let fwd_fd_base = fds.len();
+        fds.extend_from_slice(&fwd_pump.pollfds(&fwd_mux));
         match util::poll(&mut fds, timeout) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -548,7 +587,7 @@ pub(crate) fn mux_peer_loop(
         // Agent sockets: accepts open channels toward the client, reads
         // queue onto their outboxes (RFC 0011 §5; the same
         // one-signalled-fd-drives-all sweep as server_loop).
-        let agent_signalled = (agent_fd_base..fds.len())
+        let agent_signalled = (agent_fd_base..fwd_fd_base)
             .any(|i| fds[i].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0);
         if agent_signalled {
             agent_mux.queue_records(&endpoint.accept_pending());
@@ -569,7 +608,7 @@ pub(crate) fn mux_peer_loop(
                         Ok((stream, _)) => {
                             let d = endpoint.diag(0, 0);
                             let line = format!(
-                                "posh {} pid={} peer={} heard={}ms agent_channels={} opened_total={} owns_agent_sock={} session_channels={}\n",
+                                "posh {} pid={} peer={} heard={}ms agent_channels={} opened_total={} owns_agent_sock={} session_channels={} {}\n",
                                 env!("POSH_BUILD"),
                                 std::process::id(),
                                 conn.remote()
@@ -579,6 +618,7 @@ pub(crate) fn mux_peer_loop(
                                 d.next_channel_id.saturating_sub(1),
                                 d.symlink_ok,
                                 channels.len(),
+                                forward_status(forward_enabled, &fwd_mux),
                             );
                             let _ = util::write_all_retry(
                                 stream.as_raw_fd(),
@@ -608,8 +648,7 @@ pub(crate) fn mux_peer_loop(
                         // RFC 0011 §2/§3.2: a malformed envelope or foreign
                         // channel discards the instruction, never the
                         // connection.
-                        let Some((chan, message)) =
-                            channel::open_any_instruction(true, &assembled)
+                        let Some((chan, message)) = channel::open_mux_instruction(&assembled)
                         else {
                             util::log_write(
                                 "warn",
@@ -621,6 +660,25 @@ pub(crate) fn mux_peer_loop(
                         if chan.kind() == channel::KIND_AGENT {
                             let recs = agent_mux.on_instruction(chan, message);
                             endpoint.apply_records(&recs);
+                        } else if chan.kind() == channel::KIND_FORWARD {
+                            // RFC 0017: one TCP connection per channel. An
+                            // OPEN starts the connect off this loop; the
+                            // stream buffers within its window meanwhile.
+                            let events =
+                                fwd_mux.on_instruction(chan, message, now_ms(), conn.rto());
+                            for ev in &events {
+                                if let FwdEvent::Opened { id, host, port } = ev {
+                                    util::log_write(
+                                        "info",
+                                        &format!(
+                                            "forward channel {} opened to {host} port {port}",
+                                            id.ordinal()
+                                        ),
+                                    );
+                                    fwd_connector.start(*id, host.clone(), *port);
+                                }
+                            }
+                            fwd_pump.on_events(&events);
                         } else if chan.kind() == channel::KIND_SESSION
                             && chan != channel::SESSION_CHANNEL
                         {
@@ -633,14 +691,25 @@ pub(crate) fn mux_peer_loop(
                                 &mut fragmenter,
                                 connect_daemon,
                             );
-                        } else if sync::ClientMessage::decode(message).is_ok_and(|m| {
-                            caps::find(&m.caps, caps::CAP_SERVER_IDENT).is_some()
-                        }) {
+                        } else if let Some(m) = sync::ClientMessage::decode(message)
+                            .ok()
+                            .filter(|m| caps::find(&m.caps, caps::CAP_SERVER_IDENT).is_some())
+                        {
                             // RFC 0013 §3: a daemon heartbeat requesting our
                             // identity — answer with one Empty frame carrying
-                            // it on the same reserved channel.
+                            // it on the same reserved channel. RFC 0017 §7:
+                            // the same frame says whether we serve `forward`
+                            // channels, when the daemon asked.
                             let mut reply = empty_ack_frame(0, 0, 0);
                             reply.caps.push(ident_cap.clone());
+                            if forward_enabled
+                                && caps::find(&m.caps, caps::CAP_TCP_FORWARD).is_some()
+                            {
+                                reply.caps.push(caps::Cap {
+                                    id: caps::CAP_TCP_FORWARD,
+                                    payload: vec![caps::TCP_FORWARD_VERSION],
+                                });
+                            }
                             send_payload(&mut conn, &mut fragmenter, &reply.encode(), true);
                         } else if !session_discard_logged {
                             // The bare ordinal-1 heartbeat stream carries
@@ -660,6 +729,13 @@ pub(crate) fn mux_peer_loop(
                 }
             }
         }
+
+        // Forwarded TCP connections (RFC 0017): finished connects join the
+        // pump (or fail their channel), then one pass moves bytes between
+        // the target sockets and the streams. After the datagrams above, so
+        // bytes that just arrived are written out in the same iteration.
+        fwd_connector.collect(&mut fwd_mux, &mut fwd_pump);
+        fwd_pump.service(&mut fwd_mux, &fds[fwd_fd_base..]);
 
         // Bridge maintenance (session channels): daemon reads → forwarded
         // frames, buffered writes flushed, held-frame RTO retransmits, and
@@ -912,8 +988,31 @@ pub(crate) fn mux_peer_loop(
             {
                 send_on_channel(&mut conn, &mut fragmenter, chan, &payload, true);
             }
+            // Forward data goes last and is bounded per drain (RFC 0017
+            // §4.4), so neither session frames nor agent replies wait on it.
+            for (chan, payload) in fwd_mux.outgoing(now, conn.rto()) {
+                send_on_channel(&mut conn, &mut fragmenter, chan, &payload, true);
+            }
         }
     }
+}
+
+/// How often the peer loop looks for finished target connects while any is
+/// in progress (they complete on a thread, with no fd to poll).
+const FORWARD_CONNECT_POLL_MS: u64 = 20;
+
+/// The forwarding fields of the peer's status lines (FDR 0023
+/// "Observability"): whether this host serves `forward` channels, how many
+/// are open, and the stream bytes carried each way.
+fn forward_status(enabled: bool, mux: &crate::remote::forward::ForwardMux) -> String {
+    let s = mux.stats();
+    format!(
+        "tcp_forward={} fwd_channels={} fwd_tx={} fwd_rx={}",
+        if enabled { "on" } else { "off" },
+        s.channels,
+        s.tx_bytes,
+        s.rx_bytes,
+    )
 }
 
 /// Dispatches one M2 session-channel wire instruction into the channel

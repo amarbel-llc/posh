@@ -33,6 +33,9 @@ fn main() {
     // The viewport status socket (RFC 0014 §6) lives in a static: unbind on
     // every way out so its files never outlive the process.
     viewport_status::shutdown();
+    // FDR 0023: what the endpoint said about this session's `-L` forwards
+    // while the viewport owned the terminal.
+    report_session_forward_notices();
     if let Err(e) = result {
         eprintln!("posh: {e}");
         std::process::exit(1);
@@ -174,10 +177,30 @@ fn run_once() -> Result<()> {
     // in `resolve_forward_policy`. Only the roaming `host:session` path acts on
     // it; `posh ssh` passes a literal `-A` through to real ssh instead.
     let mut forward_flag = remote::agent::ForwardFlag::Unset;
+    // Local TCP port forwarding (FDR 0023), OpenSSH's spelling: `-L` values
+    // accumulate, `-N` asks for the forwards alone, with no session.
+    let mut forwards: Vec<remote::forward::ForwardSpec> = Vec::new();
+    let mut forward_only = false;
 
     let mut i = 0;
     while i < argv.len() {
         match argv[i].as_str() {
+            "-L" => {
+                let value = argv.get(i + 1).ok_or_else(|| {
+                    Error::from("-L requires [bind_address:]port:host:hostport")
+                })?;
+                forwards.push(remote::forward::ForwardSpec::parse(value)?);
+                i += 2;
+            }
+            // ssh's attached form, `-L5173:127.0.0.1:5173`.
+            arg if arg.starts_with("-L") && arg.len() > 2 => {
+                forwards.push(remote::forward::ForwardSpec::parse(&arg[2..])?);
+                i += 1;
+            }
+            "-N" => {
+                forward_only = true;
+                i += 1;
+            }
             "-g" | "--group" => {
                 group = argv
                     .get(i + 1)
@@ -222,6 +245,23 @@ fn run_once() -> Result<()> {
         }
     }
     let rest = &argv[i..];
+
+    if forward_only {
+        return cmd_forward_only(rest, &forwards, &forward_flag);
+    }
+    if !forwards.is_empty() {
+        // Forwards ride a remote session's invocation; anything else has no
+        // connection to carry them.
+        let remote_session = rest.first().is_some_and(|t| {
+            matches!(target::Target::parse(t), target::Target::RemoteSession { .. })
+        });
+        if !remote_session {
+            return Err(Error::from(
+                "-L forwards ride a remote session (posh -L ... host:session) \
+                 or run alone (posh -N -L ... host)",
+            ));
+        }
+    }
 
     let Some(command) = rest.first() else {
         return session::cmd_list(&Config::new(&group)?, ListFormat::Default, false);
@@ -400,9 +440,163 @@ fn run_once() -> Result<()> {
                 host,
                 group: g,
                 session,
-            } => cmd_ssh_session(user, host, g, &group, session, &rest[1..], &forward_flag),
+            } => {
+                if !forwards.is_empty() {
+                    // Set up BEFORE the terminal takeover, so a port that is
+                    // taken (or a server too old) is a plain error on the
+                    // primary screen and nothing attaches.
+                    if parse_remote_session_extra(&rest[1..]).0 {
+                        return Err(Error::from(
+                            "-L cannot be combined with --detach: a forward lives \
+                             with its invocation (use posh -N -L ... host)",
+                        ));
+                    }
+                    let dest = ph_dest(user.as_deref(), &host);
+                    hold_session_forwards(setup_forwards(&dest, &forwards, &forward_flag)?);
+                }
+                cmd_ssh_session(user, host, g, &group, session, &rest[1..], &forward_flag)
+            }
         },
         flag => Err(Error::Msg(format!("unknown option {flag} (see posh help)"))),
+    }
+}
+
+/// Registers `specs` with the mux endpoint for `dest` (FDR 0023) and says
+/// what is being forwarded. All or nothing: an address that cannot be bound,
+/// a far end that does not serve forwarding, or no endpoint at all is an
+/// error that names the cause and states that no forward exists. A cold
+/// endpoint's bootstrap ssh runs here, in the foreground, so its prompts are
+/// answered.
+fn setup_forwards(
+    dest: &str,
+    specs: &[remote::forward::ForwardSpec],
+    forward_flag: &remote::agent::ForwardFlag,
+) -> Result<remote::mux::ForwardHandle> {
+    let asked: Vec<String> = specs.iter().map(|s| s.bind_port.to_string()).collect();
+    let none_set_up = |e: Error| {
+        Error::Msg(format!(
+            "{e}\nposh: no forwards were set up (asked for {})",
+            asked.join(", ")
+        ))
+    };
+    if !remote::mux::mux_selected() {
+        return Err(none_set_up(Error::from(
+            "port forwarding rides the mux endpoint, which POSH_MUX=0 turns off",
+        )));
+    }
+    let seed = remote::mux::seed_cold_endpoint_foreground(dest, Family::Auto, None)
+        .map_err(none_set_up)?;
+    let handle = remote::mux::ensure_forwards(
+        remote::mux::EndpointRequest {
+            dest: dest.to_string(),
+            family: Family::Auto,
+            port_range: None,
+            // A daemon this spawns is an ordinary endpoint, so a session
+            // that joins it later still gets agent forwarding. The forward
+            // itself never turns agent service on (a hold, not a ref).
+            agent_source: resolve_agent_source(forward_flag),
+            seed,
+        },
+        specs,
+    )
+    .map_err(none_set_up)?;
+    for spec in specs {
+        eprintln!(
+            "posh: forwarding {} -> {} on {dest}",
+            spec.bind_label(),
+            spec.target_label()
+        );
+    }
+    Ok(handle)
+}
+
+/// `posh -N -L ... [user@]host` (FDR 0023): the forwards alone. Stays in the
+/// foreground until interrupted; the forwards end with it. No session ref is
+/// taken, so the endpoint's agent service stays off for as long as this is
+/// the only thing holding it.
+fn cmd_forward_only(
+    rest: &[String],
+    specs: &[remote::forward::ForwardSpec],
+    forward_flag: &remote::agent::ForwardFlag,
+) -> Result<()> {
+    const USAGE: &str =
+        "usage: posh -N -L [bind_address:]port:host:hostport [-L ...] [user@]host";
+    if specs.is_empty() {
+        return Err(Error::Msg(format!("-N needs at least one -L forward\n{USAGE}")));
+    }
+    let [target] = rest else {
+        return Err(Error::from(USAGE));
+    };
+    let dest = match target::Target::parse(target) {
+        target::Target::Host { user, host } => ph_dest(user.as_deref(), &host),
+        // Under -N a bare word is a host, as it is to ssh.
+        target::Target::LocalSession { name } => name,
+        target::Target::RemoteSession { .. } | target::Target::Local { .. } => {
+            return Err(Error::Msg(format!(
+                "-N takes a host, not a session; drop -N to forward for the life \
+                 of a session's viewport\n{USAGE}"
+            )))
+        }
+    };
+    util::install_daemon_signal_handlers();
+    let mut handle = setup_forwards(&dest, specs, forward_flag)?;
+    loop {
+        if util::take_flag(&util::SIGTERM_RECEIVED) {
+            return Ok(());
+        }
+        match handle.next_event(std::time::Duration::from_millis(500)) {
+            None => {}
+            Some(remote::mux::ForwardEvent::Notice { fatal, text }) => {
+                if fatal {
+                    return Err(Error::Msg(format!("{text}; the forwards are closed")));
+                }
+                eprintln!("posh: {text}");
+            }
+            Some(remote::mux::ForwardEvent::EndpointGone) => {
+                return Err(Error::from(
+                    "the mux endpoint went away, and the forwards with it; run the command again",
+                ))
+            }
+        }
+    }
+}
+
+/// What the endpoint said about a session invocation's forwards while the
+/// viewport owned the terminal; printed by [`report_session_forward_notices`]
+/// once the terminal is restored.
+static SESSION_FORWARD_NOTICES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Keeps a session invocation's forwards for the life of the PROCESS — across
+/// the FDR 0016 re-attach loop, not just the first attach — by parking the
+/// handle on a thread that also drains the endpoint's notices (an unread
+/// socket would eventually cost the forwards).
+fn hold_session_forwards(mut handle: remote::mux::ForwardHandle) {
+    std::thread::spawn(move || loop {
+        match handle.next_event(std::time::Duration::from_secs(1)) {
+            None => {}
+            Some(remote::mux::ForwardEvent::Notice { text, .. }) => {
+                if let Ok(mut held) = SESSION_FORWARD_NOTICES.lock() {
+                    // Bounded: a flapping target must not grow this forever.
+                    if held.len() < 64 {
+                        held.push(text);
+                    }
+                }
+            }
+            Some(remote::mux::ForwardEvent::EndpointGone) => {
+                if let Ok(mut held) = SESSION_FORWARD_NOTICES.lock() {
+                    held.push("the mux endpoint went away, and the forwards with it".to_string());
+                }
+                return;
+            }
+        }
+    });
+}
+
+fn report_session_forward_notices() {
+    if let Ok(mut held) = SESSION_FORWARD_NOTICES.lock() {
+        for text in held.drain(..) {
+            eprintln!("posh: {text}");
+        }
     }
 }
 
@@ -2081,8 +2275,26 @@ SYNOPSIS
                                        With --detach, create the session on
                                        the host and return without attaching
                                        — the remote analog of attach --detach.)
+    posh -N -L [bind:]port:host:hostport [-L ...] [user@]host
+                                      (forward local TCP ports to the host
+                                       over the roaming connection, with no
+                                       session; FDR 0023.)
 
 GLOBAL OPTIONS
+    -L [bind_address:]port:host:hostport
+        Forward a local TCP port, as ssh -L does: listen on port on this
+        machine (127.0.0.1 unless bind_address says otherwise; an empty
+        one or * is every address) and carry each connection, over the
+        host's roaming connection, to host:hostport as the REMOTE host
+        reaches it. Repeatable. Rides a host:session invocation, or -N.
+        A port that cannot be bound is an error and no forward is set up.
+        Needs the mux endpoint (not POSH_MUX=0). FDR 0023.
+
+    -N
+        No session: set up the -L forwards and stay in the foreground
+        until interrupted. The target is a host. Agent forwarding is not
+        served to the host while only -N invocations are running.
+
     -g, --group GROUP
         Session group (default: \"default\", or $POSH_GROUP). Each group is
         a subdirectory of the socket directory.
@@ -2311,6 +2523,28 @@ OTHER
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// FDR 0023: `-N` refuses what it cannot mean — no forwards, a session
+    /// target, no target — before it touches the network or the endpoint.
+    #[test]
+    fn forward_only_refuses_bad_invocations_by_name_before_connecting() {
+        let flag = remote::agent::ForwardFlag::Unset;
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        let spec = remote::forward::ForwardSpec::parse("5173:127.0.0.1:5173").unwrap();
+
+        let e = cmd_forward_only(&args(&["box"]), &[], &flag).unwrap_err().to_string();
+        assert!(e.contains("-N needs at least one -L forward"), "{e}");
+        for session_target in ["box:dev", "user@box:grp/dev", ":dev"] {
+            let e = cmd_forward_only(&args(&[session_target]), &[spec.clone()], &flag)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("-N takes a host, not a session"), "{session_target}: {e}");
+        }
+        for rest in [args(&[]), args(&["box", "extra"])] {
+            let e = cmd_forward_only(&rest, &[spec.clone()], &flag).unwrap_err().to_string();
+            assert!(e.starts_with("usage: posh -N -L"), "{e}");
+        }
+    }
 
     /// posh#154: `POSH_RELAY` takes the shared off spellings (it used to honour
     /// only an exact `0`); unset, empty and anything else keep the relay.

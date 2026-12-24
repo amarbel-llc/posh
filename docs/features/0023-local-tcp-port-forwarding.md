@@ -1,10 +1,13 @@
 ---
-status: proposed
+status: experimental
 date: 2026-12-24
-promotion-criteria: "to `experimental` in the commit that lands the first
-  working version (posh#264). To `stable`: a week of daily use forwarding a
-  dev server while roaming, with no forward-specific wedge, and the notices of
-  a session-mode invocation reaching the viewport (see Limitations)."
+promotion-criteria: "`experimental` since the commit that landed the first
+  working version (posh#264): the engine and end-to-end tests listed under
+  Testing pass. NOT yet exercised: a real ssh bootstrap to a second host, and
+  a real network change. To `stable`: that manual walkthrough done, a week of
+  daily use forwarding a dev server while roaming with no forward-specific
+  wedge, and the notices of a session-mode invocation reaching the viewport
+  (see Limitations)."
 ---
 
 # Local TCP port forwarding (`-L`, `-N`)
@@ -63,17 +66,18 @@ The same forwards for the life of a session's viewport:
 A local port that is taken. Nothing is forwarded, and posh says so:
 
     $ posh -N -L 5173:127.0.0.1:5173 -L 8790:127.0.0.1:8790 box
-    posh: cannot listen on 127.0.0.1:8790: Address already in use
+    posh: cannot listen on 127.0.0.1:8790: Address already in use (os error 98)
     posh: no forwards were set up (asked for 5173, 8790)
 
 A remote port nobody listens on. That one connection is closed; the other
 forward, and any session, carry on:
 
-    posh: forward 127.0.0.1:8790: box could not connect to 127.0.0.1:8790: Connection refused
+    posh: forward 127.0.0.1:8790: the remote host could not connect to 127.0.0.1:8790: Connection refused (os error 111)
 
-A server that is too old:
+A server that is too old, or whose host turned forwarding off:
 
-    posh: box runs posh 0.9.3+abc1234, which does not support TCP forwarding (posh#264); update posh there
+    posh: the remote host runs posh 0.4.3+abc1234, which does not offer TCP forwarding (it predates posh#264, or POSH_TCP_FORWARD=0 is set there)
+    posh: no forwards were set up (asked for 5173, 8790)
 
 ## How it is carried
 
@@ -94,7 +98,10 @@ A server that is too old:
   connection, opens a `forward` channel (RFC 0017). The remote peer connects
   to the target and the two ends pump bytes.
 - **Roaming** is the connection's: a change of the client's address moves
-  every channel with it, open TCP connections included.
+  every channel with it, open TCP connections included. The server learns
+  the new address from the client's next datagram. A connection that is only
+  downloading sends nothing of its own until then, so it can pause for up to
+  three seconds (the keepalive interval) after the change, then resumes.
 - **A lost far end** (the remote peer exits after 60 s without hearing the
   client: a long sleep, a long outage) is repaired by the endpoint's existing
   reconnect. The connections that were open are closed, because their far
@@ -205,15 +212,39 @@ is the kill switch for a host where connections out of the user's account
 should not be this easy; it is read at each (re)connect, so it needs no
 deploy.
 
+## Security
+
+The exposure is `ssh -L`'s, stated plainly:
+
+- **On the client machine,** a forwarded port on `127.0.0.1` can be reached
+  by every local user and process, not only the one who asked for it. They
+  reach the remote service as if they were on the remote host's loopback.
+  A non-loopback bind address extends that to the network, and is never the
+  default.
+- **On the remote host,** the peer connects to the target as the user who
+  owns the posh connection, to any host and port that user could reach. The
+  client is that user (it bootstrapped the peer over ssh and can already run
+  commands there), so this grants nothing new; it is quieter than a shell
+  command, which is what `POSH_TCP_FORWARD=0` is for.
+- **The remote host cannot open a forward toward the client.** Only the
+  client opens `forward` channels (RFC 0017 §1).
+- **The agent is not exposed by a forward** (see "`-N` keeps the connection,
+  not the agent").
+- **Any process with the user's uid on the client machine can ask the
+  endpoint for a forward,** as it can already open a session through it. The
+  endpoint's socket sits in a `0700` directory and has no finer check;
+  FDR 0022's session confinement does not cover it.
+
 ## Limitations
 
 - **Local forwards only.** No remote forwards (`-R`), no SOCKS (`-D`), no
   UDP, no unix sockets. RFC 0017 reserves the identifier space for `-R`.
-- **In a session, per-connection failures go to the endpoint's log**
-  (`<base>/mux/<key>.log`), not to the screen: the viewport owns the terminal
-  and there is no notice surface for the endpoint to draw on yet. Under `-N`
-  they go to stderr. Setup errors are printed before the terminal is taken
-  over, in both modes.
+- **In a session, per-connection failures are not shown while the viewport
+  is open.** They go to the endpoint's log (`<base>/mux/<key>.log`) at once
+  and are printed when the viewport ends: the viewport owns the terminal and
+  there is no notice surface for the endpoint to draw on yet. Under `-N` they
+  go to stderr as they happen. Setup errors are printed before the terminal
+  is taken over, in both modes.
 - **`127.0.0.1` only by default,** not `::1`. A browser that resolves
   `localhost` to `::1` first falls back to `127.0.0.1`; `-L [::1]:port:…`
   adds the other listener.
@@ -246,14 +277,18 @@ adds is on the surfaces that exist:
 
 - `posh mux ls --raw` (the endpoint's status line) gains `holds=`,
   `forwards=` (listeners), `fwd_channels=` (open connections), and
-  `fwd_tx=`/`fwd_rx=` (stream bytes since the endpoint started).
+  `fwd_tx=`/`fwd_rx=`/`fwd_retx=` (stream bytes sent, received and
+  retransmitted on the current wire).
 - The endpoint's log gains a line per forward set up and torn down, per
-  failed connection (with the remote's reason), and per window stall longer
-  than a few seconds.
-- The remote peer's status line and SIGUSR2 dump gain `fwd_channels=`.
+  failed connection (with the remote's reason), per connection refused at the
+  64-connection bound, and one when a dead wire closes open connections.
+- The remote peer's status line and SIGUSR2 dump gain `tcp_forward=`,
+  `fwd_channels=`, `fwd_tx=` and `fwd_rx=`; its log gains a line per channel
+  opened and per failed connect.
 
-What would be worth measuring if posh grew a metrics sink: forwards open,
-bytes each way, retransmitted bytes, and time spent window-blocked.
+Not built: a line when a connection sits window-blocked for seconds. What
+would be worth measuring if posh grew a metrics sink: forwards open, bytes
+each way, retransmitted bytes, and time spent window-blocked.
 
 ## Testing
 
@@ -261,12 +296,20 @@ Unit: the `-L` grammar; the payload codec; the stream engine in virtual time
 (open, both half-closes, loss, reordering, the window, the probe, the lost
 final acknowledgement).
 
-End to end, in-process over loopback UDP with the real endpoint loop and the
-real remote peer loop: an HTTP request through each of two forwards; the same
-through an impairment relay with loss; megabytes in both directions with the
-bytes compared, while a slow reader holds memory bounded; a refused target; a
-taken local port; a change of the client's address mid-connection; and a
+End to end (`remote::mux::forward_e2e`), in-process over loopback UDP with
+the real endpoint loop and the real remote peer loop: an HTTP request through
+each of two forwards; megabytes in both directions through an impairment
+relay with 2% datagram loss, the bytes compared, a reader that starts late,
+and a keystroke on a session of the same connection acknowledged meanwhile
+(measured on the development host, debug build: 80 keystrokes during a 5 MiB
+transfer, the slowest acknowledged in 113 ms); a refused target; a taken
+local port; a remote that does not serve forwarding; an endpoint too old to
+know the verb; a change of the client's address mid-connection; and a
 rebuilt wire, after which a new connection through the same listener works.
+RFC 0017 "Conformance Testing" maps each requirement to its test.
+
+Not tested by automation: a real ssh bootstrap to a second host and a real
+network change. The first use on a real host is that test.
 
 ## More Information
 

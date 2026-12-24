@@ -199,6 +199,52 @@ just debug-posh-procs            # or: pgrep -af posh-server; pgrep -af 'posh at
 - [ ] `POSH_RELAY=0` on the same session another time still interoperates —
       relay and legacy bootstraps are negotiation-compatible against either daemon.
 
+## 7. Local TCP port forwarding (FDR 0023)
+
+What the automated tests do NOT cover: a real ssh bootstrap to a second host
+and a real network change. Both machines need a posh that has `-L` (the client
+says so by name if the remote does not). Prereq on `otherhost`: something
+listening on its loopback. One line does it, in a shell there:
+
+```sh
+python3 -m http.server 5173 --bind 127.0.0.1     # on otherhost; any loopback service works
+```
+
+Then on the machine you are sitting at:
+
+```sh
+$P -N -L 5173:127.0.0.1:5173 otherhost           # stays in the foreground; Ctrl-C ends it
+# expect:  posh: forwarding 127.0.0.1:5173 -> 127.0.0.1:5173 on otherhost
+curl -sS http://127.0.0.1:5173/ | head -3        # in a second shell
+$P mux ls --raw                                  # the endpoint's line
+```
+
+- [ ] `curl` prints the directory listing that `otherhost` serves.
+- [ ] The `mux ls --raw` line for `otherhost` shows `holds=1 forwards=1` and
+      `refs=0`: the forward holds the endpoint and takes no session ref, so
+      agent forwarding is off while only `-N` runs.
+- [ ] Roam: switch networks (toggle wifi/VPN) with `-N` still running, then
+      `curl` again. It answers, with no restart. A download in progress may
+      pause for up to three seconds first.
+- [ ] Long outage: suspend the laptop for two minutes, resume, `curl` again.
+      The first request may wait while the endpoint reconnects (`mux ls`
+      shows `state=reconnecting`, then `connected`), then answers.
+- [ ] Dead target: `$P -N -L 5174:127.0.0.1:59999 otherhost` (nothing listens
+      on 59999 there), then `curl http://127.0.0.1:5174/`. `curl` fails at once
+      and the `-N` terminal prints `posh: forward 127.0.0.1:5174: the remote
+      host could not connect to 127.0.0.1:59999: Connection refused …`. The
+      first forward still answers.
+- [ ] Taken port: run the same `-N -L 5173:…` twice. The second prints
+      `cannot listen on 127.0.0.1:5173: Address already in use …` and
+      `no forwards were set up`, and exits non-zero. The first is untouched.
+- [ ] With a session: `$P -L 5173:127.0.0.1:5173 otherhost:dev`. `curl` works
+      while the viewport is open and the terminal stays responsive during a
+      large download; once the viewport has ended (`Ctrl-^ .`) `curl` gets
+      connection refused.
+- [ ] Kill switch: with `POSH_TCP_FORWARD=0` in the environment a
+      non-interactive ssh command sees on `otherhost`, and after its endpoint
+      has restarted, `-N -L …` fails with `does not offer TCP forwarding`.
+
 ## Known gaps — do not file as new bugs
 
 None currently. The Wave D/E gaps that used to live here — wheel scroll

@@ -152,7 +152,8 @@ stream-identifier approach.
 |---|---|---|---|
 | 0 | `session` | `ClientMessage` / `ServerFrame` | client |
 | 1 | `agent` | agent-channel payload (§5) | server |
-| 2..127 | — | RESERVED | — |
+| 2 | `forward` | forward-channel payload (RFC 0017 §2), one TCP connection per channel; added by RFC 0017 (2026-12-24) | client |
+| 3..127 | — | RESERVED | — |
 
 - A receiver encountering a RESERVED kind MUST discard the instruction and
   SHOULD respond with a CLOSE (§3.3) for that identifier. It MUST NOT treat an

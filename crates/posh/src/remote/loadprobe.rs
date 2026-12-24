@@ -196,31 +196,47 @@ impl Shaper {
 /// bench client never roams, so it never changes within a run. AEAD passes
 /// through untouched — the
 /// relay never decrypts, so it cannot corrupt, only delay/drop/queue.
-struct LossyLink {
+pub(crate) struct LossyLink {
     client_addr: SocketAddr,
     stop: Arc<AtomicBool>,
+    /// Set by [`roam`](Self::roam): the relay re-binds its server-facing
+    /// socket, so the server sees the client arrive from a new address.
+    roam: Arc<AtomicBool>,
+    /// The server-facing socket's current port (what the server pins).
+    server_facing_port: Arc<AtomicU64>,
     up: Arc<DirCounters>,
     down: Arc<DirCounters>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl LossyLink {
-    fn start(shape: LinkShape, server_addr: SocketAddr) -> LossyLink {
+    pub(crate) fn start(shape: LinkShape, server_addr: SocketAddr) -> LossyLink {
         let sock_c = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
-        let sock_s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let mut sock_s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         sock_c.set_nonblocking(true).unwrap();
         sock_s.set_nonblocking(true).unwrap();
         let client_addr = sock_c.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
+        let roam = Arc::new(AtomicBool::new(false));
+        let server_facing_port =
+            Arc::new(AtomicU64::new(u64::from(sock_s.local_addr().unwrap().port())));
         let up = Arc::new(DirCounters::default());
         let down = Arc::new(DirCounters::default());
         let (stop2, up2, down2) = (stop.clone(), up.clone(), down.clone());
+        let (roam2, port2) = (roam.clone(), server_facing_port.clone());
         let thread = std::thread::spawn(move || {
             let mut up_shaper = Shaper::new(shape, 0xA5);
             let mut down_shaper = Shaper::new(shape, 0x5A);
             let mut client: Option<SocketAddr> = None;
             let mut buf = [0u8; 2048];
             while !stop2.load(Ordering::Relaxed) {
+                if roam2.swap(false, Ordering::Relaxed) {
+                    // A roam, as the server sees it: the same authenticated
+                    // peer, from an address it has never heard from.
+                    sock_s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+                    sock_s.set_nonblocking(true).unwrap();
+                    port2.store(u64::from(sock_s.local_addr().unwrap().port()), Ordering::Relaxed);
+                }
                 let mut fds = vec![
                     util::pollfd(std::os::fd::AsRawFd::as_raw_fd(&sock_c), libc::POLLIN),
                     util::pollfd(std::os::fd::AsRawFd::as_raw_fd(&sock_s), libc::POLLIN),
@@ -249,14 +265,30 @@ impl LossyLink {
                 }
             }
         });
-        LossyLink { client_addr, stop, up, down, thread: Some(thread) }
+        LossyLink { client_addr, stop, roam, server_facing_port, up, down, thread: Some(thread) }
     }
 
-    fn client_addr(&self) -> SocketAddr {
+    pub(crate) fn client_addr(&self) -> SocketAddr {
         self.client_addr
     }
 
-    fn stop(&mut self) {
+    /// Makes the client roam: from the next datagram on, the server hears
+    /// it from a different source address.
+    pub(crate) fn roam(&self) {
+        self.roam.store(true, Ordering::Relaxed);
+    }
+
+    /// The port the server currently hears the client from.
+    pub(crate) fn server_facing_port(&self) -> u64 {
+        self.server_facing_port.load(Ordering::Relaxed)
+    }
+
+    /// Datagrams the relay dropped as random loss, both directions.
+    pub(crate) fn dropped(&self) -> u64 {
+        self.up.dropped_loss.load(Ordering::Relaxed) + self.down.dropped_loss.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
             let _ = t.join();

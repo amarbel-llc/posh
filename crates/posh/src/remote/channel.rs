@@ -19,6 +19,8 @@ pub const ENVELOPE_LEN: usize = 9;
 /// §3.2: channel kinds.
 pub const KIND_SESSION: u8 = 0;
 pub const KIND_AGENT: u8 = 1;
+/// RFC 0017 §1: one TCP connection of a `-L` forward, client-initiated.
+pub const KIND_FORWARD: u8 = 2;
 
 /// §3.2/§3.3: the single client-initiated `session` channel this increment
 /// carries every `ClientMessage`/`ServerFrame` on. The envelope is symmetric,
@@ -184,6 +186,22 @@ pub fn open_any_instruction(enveloped: bool, payload: &[u8]) -> Option<(ChannelI
     let admitted = (!ch.server_initiated() && ch.kind() == KIND_SESSION && ch.is_data())
         || (ch.server_initiated() && ch.kind() == KIND_AGENT && ch.is_data());
     admitted.then_some((ch, rest))
+}
+
+/// The receive gate of the two loops that carry `forward` channels (the mux
+/// daemon and its remote peer): everything [`open_any_instruction`] admits,
+/// plus a client-initiated `forward` data channel (RFC 0017 §1). A separate
+/// gate rather than a wider `open_any_instruction`, so the loops that do not
+/// serve the kind keep discarding it at the gate (RFC 0011 §3.2) instead of
+/// each having to remember to. The server-initiated half of the kind is
+/// reserved and admitted nowhere.
+pub fn open_mux_instruction(payload: &[u8]) -> Option<(ChannelId, &[u8])> {
+    if let Some(admitted) = open_any_instruction(true, payload) {
+        return Some(admitted);
+    }
+    let (env, rest) = Envelope::parse(payload).ok()?;
+    let ch = env.channel;
+    (!ch.server_initiated() && ch.kind() == KIND_FORWARD && ch.is_data()).then_some((ch, rest))
 }
 
 /// [`open_any_instruction`] filtered to the session channel — the Task 4

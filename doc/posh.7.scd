@@ -55,6 +55,19 @@ prints a *POSH CONNECT* line, and exits; the long-lived transport is
 UDP, not the ssh connection (which is gone seconds later). This is why
 posh cannot lean on *ssh -A* and similar connection-scoped facilities.
 
+# PORT FORWARDING
+
+For the same reason posh cannot lean on *ssh -L*: an ssh tunnel is a TCP
+connection and dies when the network changes. *posh -L* carries a local
+TCP port to the host over the roaming transport instead, so a service on
+the host's loopback stays reachable while the client roams. One local
+process per destination (the mux endpoint) owns the connection to the
+host; it also owns the forwarding listeners, and each TCP connection made
+to one becomes a channel on that connection, flow-controlled in both
+directions. The forwards belong to the *posh* invocation that asked for
+them and end with it. See *-L* and *-N* in *posh*(1); the record is FDR
+0023 and the wire contract RFC 0017.
+
 # PERSISTENCE
 
 A *session* is owned by a daemon, not by any client or connection. The

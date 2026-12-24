@@ -16,6 +16,8 @@ posh - persistent, roaming terminal sessions
 
 *posh* [_user_@]_host_*:*[_group_/]_session_ [*--detach*] [_command_...]
 
+*posh* *-N* *-L* _forward_ [*-L* _forward_]... [_user_@]_host_
+
 # DESCRIPTION
 
 *posh* combines zmx-style local session persistence (a daemon per
@@ -152,6 +154,62 @@ targets are overwhelmingly your own hosts; the trust model is otherwise
 identical to *ssh -A*, so prefer confirm-constrained keys (*ssh-add -c*)
 for hosts you do not fully trust. A *-a*/*-A* after *start --ephemeral*
 is the real *ssh* flag on the bootstrap, not posh forwarding.
+
+*-L* \[_bind_address_*:*]_port_*:*_host_*:*_hostport_
+	Forward a local TCP port, as *ssh -L* does (FDR 0023): listen on
+	_port_ on this machine and carry every connection, over the roaming
+	connection to the target host, to _host_*:*_hostport_ as the
+	*remote* host reaches it. So _host_ *127.0.0.1* is the remote
+	host's loopback. Repeatable. The grammar is OpenSSH's; write an IPv6
+	address in brackets (*[::1]:8080:[::1]:80*).
+
+	Without _bind_address_ (or with *localhost*) the listener binds
+	*127.0.0.1* only. An explicit address binds there; an empty one or
+	an asterisk binds every address, which lets other machines on your
+	network reach the remote service through you. posh never listens
+	beyond loopback unless the value says so.
+
+	The forwards belong to the invocation that asked for them. With a
+	_host_*:*_session_ target they last for the life of that viewport
+	(detach ends them); with *-N* until it is interrupted. They cannot
+	be combined with *--detach*.
+
+	Setting up is all or nothing. If any listener cannot be bound (the
+	port is in use), *posh* names that address, says that no forwards
+	were set up, and exits non-zero without attaching. The same holds
+	when the remote *posh-server* does not offer forwarding: it is too
+	old, or its host set _POSH_TCP_FORWARD=0_ (see *posh-server*(1)).
+	The error names the remote's build.
+
+	A connection whose remote target cannot be reached (nothing listens
+	on _hostport_) is closed, with a message naming the target. Only
+	that connection is affected: the forward keeps listening, and other
+	forwards and the session carry on. Under *-N* the message goes to
+	standard error. In a session it is printed when the viewport ends
+	and written to the endpoint's log (_<socket-dir>/mux/<key>.log_)
+	at once.
+
+	What survives: a change of network (roaming) keeps every forwarded
+	connection, open ones included. A download in progress may pause for
+	up to three seconds after the change, until the client's next
+	keepalive tells the server the new address. If the remote end is
+	lost for good (it gives up after 60 seconds without hearing the
+	client, as after a long sleep), the endpoint reconnects by itself:
+	connections that were open are closed, the listeners stay, and a
+	connection made while it reconnects waits and then goes through.
+
+	Limits: local forwards only (no *-R*, no *-D*, no UDP or Unix
+	sockets); at most 64 forwarded connections at once per destination;
+	throughput is sized for a development server's pages, not bulk
+	transfer. Forwarding needs the mux endpoint, so it is an error under
+	_POSH_MUX=0_.
+
+*-N*
+	No session: set up the *-L* forwards and stay in the foreground
+	until interrupted (Ctrl-C). The target is a host. While only *-N*
+	invocations hold a destination's endpoint, its agent forwarding is
+	*off*: a forward left running does not expose your SSH agent to the
+	remote host with no terminal attached. *-A* does not change that.
 
 # SESSION COMMANDS
 
@@ -616,7 +674,8 @@ _POSH_MUX_
 	exactly the pre-promotion behaviour. If the endpoint cannot be
 	reached or spawned (an older remote *posh-server* without the
 	*agent* verb included), the invocation warns once and falls back to
-	per-connection forwarding.
+	per-connection forwarding. TCP port forwarding (*-L*) has no such
+	fallback: it rides the endpoint only.
 
 	While the endpoint owns forwarding, the session bootstrap still hands
 	the new session _SSH_AUTH_SOCK=<base>/agent/sock_ (the stable path the
@@ -779,6 +838,20 @@ List local and remote sessions:
 ```
 posh list
 posh list box:
+```
+
+Keep a development server on the host's loopback reachable from this
+machine's browser while roaming, with no terminal (the equivalent of
+*ssh -N -L 5173:127.0.0.1:5173 -L 8790:127.0.0.1:8790 user@box*):
+
+```
+posh -N -L 5173:127.0.0.1:5173 -L 8790:127.0.0.1:8790 user@box
+```
+
+The same forward for as long as a session's viewport is open:
+
+```
+posh -L 5173:127.0.0.1:5173 box:dev
 ```
 
 # SEE ALSO

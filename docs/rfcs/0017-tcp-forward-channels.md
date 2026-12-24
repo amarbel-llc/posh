@@ -1,5 +1,5 @@
 ---
-status: proposed
+status: experimental
 date: 2026-12-24
 ---
 
@@ -145,11 +145,18 @@ The open body is present if and only if OPEN is set:
   `recv_ack + window`, using the most recent `recv_ack` and `window` it has
   received from the peer (of two instructions, the one with the higher
   `recv_ack` is the more recent; on a tie, the one received later).
+- Until it has received an instruction from the peer on the channel, a
+  sender MUST assume a window of 16 KiB. A receiver therefore MUST be able to
+  buffer at least that much per channel from the moment the channel opens.
+  This is what lets a request ride with the OPEN instead of waiting a round
+  trip for the first window.
 - A receiver MUST advertise a window no larger than the space it actually has
   for bytes it has accepted and not yet written to its socket. It MAY discard
   bytes beyond the window it advertised.
-- A receiver whose window reopens after having been smaller than one
-  instruction SHOULD send an instruction promptly.
+- A receiver whose window has grown substantially over what it last
+  advertised SHOULD send an instruction promptly, and SHOULD NOT send one
+  for every small read (a quarter of its buffer is the implemented
+  threshold).
 - A sender that has data pending and cannot send any of it because of the
   window MUST send an instruction with PING set, and no data, on its
   retransmission cadence, until the window opens. This is the window probe: it
@@ -284,27 +291,49 @@ RFC 0001's capability registry gains:
 
 ## Conformance Testing
 
-To be filled in, with test names, by the change that implements this
-document:
+IMPLEMENTED. The engine tests run in virtual time with no socket
+(`remote::forward::tests::`); the end-to-end tests run the production
+endpoint loop and the production remote peer loop over loopback UDP with TCP
+on both sides (`remote::mux::forward_e2e::`).
 
 - Payload encode/decode round trip, including the open body, a truncated
-  header, a truncated open body and an unknown flag.
-- OPEN, data in both directions, EOF from each side in either order, and the
-  orderly close with no CLOSE on the wire.
-- The lost final acknowledgement: a retired identifier answers a retransmitted
-  EOF with CLOSE and the peer finishes cleanly.
+  header, a truncated open body and an unknown flag:
+  `payload_roundtrips_with_and_without_an_open_body`,
+  `payload_rejects_a_short_header_and_a_bad_open_body`,
+  `malformed_and_unknown_instructions_are_discarded_or_failed_never_adopted`.
+- OPEN, data in both directions, EOF from each side, and the orderly close
+  with no CLOSE on the wire:
+  `open_carries_the_target_and_data_flows_both_ways_to_an_orderly_close`.
+- The lost final acknowledgement (§5):
+  `a_retired_identifier_answers_a_retransmitted_eof_with_close`.
 - Retransmission across loss, reordering and duplication with the delivered
-  stream byte-identical to the sent one.
-- The window: a receiver that stops reading holds the sender at the window;
-  the sender's memory stays within its bound; the window probe recovers a lost
-  reopening.
+  stream byte-identical to the sent one:
+  `megabytes_survive_loss_duplication_and_reordering_byte_for_byte` (engine,
+  three seeds) and
+  `megabytes_cross_both_ways_under_loss_while_the_terminal_stays_responsive`
+  (end to end, 2% datagram loss; it also measures a keystroke's
+  acknowledgement on a session channel of the same connection during the
+  transfer, the §4.4 / RFC 0011 §4.1 ordering).
+- The window (§4.2):
+  `a_reader_that_stops_holds_the_sender_at_the_window_and_memory_stays_bounded`,
+  `the_window_probe_recovers_a_lost_reopening`.
+- Congestion (§4.4): `a_timeout_cuts_the_in_flight_bound_and_progress_restores_it`,
+  `a_drain_is_capped_so_session_traffic_is_never_far_behind`.
 - FAIL for an unreachable target, with its reason, leaving other channels
-  untouched; FAIL at the channel bound.
-- Negotiation: a server without `TCP_FORWARD` is never sent an OPEN, and the
-  client reports forwarding as unsupported.
-- Roaming and rebuild: an open channel carries on across a change of the
-  client's address; after a rebuilt transport the old local sockets are
-  closed and a new connection through the same listener works.
+  untouched; FAIL at the channel bound and from a refusing server (§6):
+  `a_failed_target_fails_that_channel_only_and_carries_the_reason`,
+  `the_channel_bound_and_a_disabled_server_answer_fail`, and end to end
+  `a_dead_remote_port_fails_that_connection_only_and_says_why`. Abort:
+  `an_abort_reaches_the_peer_as_a_reasonless_close`.
+- Negotiation (§7): a server without `TCP_FORWARD` is never sent an OPEN, and
+  the client reports forwarding as unsupported, naming the build:
+  `a_remote_that_does_not_serve_forwarding_is_reported_by_its_build`.
+- Roaming and rebuild (§8):
+  `a_forward_survives_the_client_changing_address_mid_connection`,
+  `the_listener_survives_a_rebuilt_wire_and_a_new_connection_works`.
+
+Not covered by an automated test: a real ssh bootstrap, a real second host
+and a real network change. `docs/manual-testing.md` §7 is that walkthrough.
 
 ## Compatibility
 

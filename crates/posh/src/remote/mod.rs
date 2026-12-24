@@ -17,6 +17,10 @@ pub mod connect_progress;
 pub mod crypto;
 pub mod datagram;
 pub mod diag;
+/// Local TCP port forwarding (FDR 0023): the `-L` grammar, the RFC 0017
+/// `forward` channel payload and stream engine, and the TCP socket pump the
+/// mux daemon and its remote peer splice into their loops.
+pub mod forward;
 /// Re-export shim: the `Snapshot` model and `new_frame` renderer moved to
 /// posh-proto (github #75). `open`/`close` stay here because they inject this
 /// crate's terminfo smcup/rmcup pair into posh-proto's param-based
