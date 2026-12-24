@@ -161,7 +161,10 @@ full story lives; this list is not a tour of the system.
   one — the invariant is structural, not per-stream discipline.
 - **A remote attach takes over the terminal FIRST**, before the mux endpoint
   ensure, and hosts its whole establishment — the bootstrap ssh included —
-  in a palette-style modal. Off-tty there is no takeover. This is why
+  in a palette-style modal. Off-tty there is no takeover. One exception:
+  with `-L` the forwards are set up BEFORE the takeover (a cold endpoint's
+  bootstrap ssh then runs in the plain foreground, `setup_forwards`), so a
+  taken port is a plain error and nothing attaches — FDR 0023. This is why
   ordering matters around `cmd_ssh_session` / `cmd_ssh`: FDR 0019.
 - **Predictor and renderer are orthogonal axes** (`predict/`): the model
   decides WHAT is predicted and hands the renderer a `RenderAdvice`; the

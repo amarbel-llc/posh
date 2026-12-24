@@ -185,9 +185,9 @@ is the real *ssh* flag on the bootstrap, not posh forwarding.
 	on _hostport_) is closed, with a message naming the target. Only
 	that connection is affected: the forward keeps listening, and other
 	forwards and the session carry on. Under *-N* the message goes to
-	standard error. In a session it is printed when the viewport ends
-	and written to the endpoint's log (_<socket-dir>/mux/<key>.log_)
-	at once.
+	standard error. In a session it is printed when *posh* exits and
+	written to the endpoint's log (_<socket-dir>/mux/<key>.log_) at
+	once.
 
 	What survives: a change of network (roaming) keeps every forwarded
 	connection, open ones included. A download in progress may pause for

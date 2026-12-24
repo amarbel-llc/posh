@@ -1611,6 +1611,10 @@ fn mux_loop(
     let mut listeners: Vec<forward::ForwardListener> = Vec::new();
     let mut remote_forward: Option<bool> = None;
     let mut notices: Vec<forward::ForwardNotice> = Vec::new();
+    let mut accept_pause_until: u64 = 0;
+    // `(conn_id, deadline)`: forward requests whose listeners are bound but
+    // whose ack waits for the far end's answer (`remote_forward`).
+    let mut pending_forward_acks: Vec<(u64, u64)> = Vec::new();
     let mut state = MuxState::new(linger_ms, now_ms());
     let mut conns: Vec<IpcConn> = Vec::new();
     // M2 session channels: the wire allocator (ordinal 1 = SESSION_CHANNEL,
@@ -1740,7 +1744,8 @@ fn mux_loop(
         // otherwise a connection waits in the kernel's listen queue, which a
         // browser rides out, instead of being accepted and dropped.
         let listen_base = fds.len();
-        let accepting = reconnect.is_none() && remote_forward == Some(true);
+        let accepting =
+            reconnect.is_none() && remote_forward == Some(true) && now >= accept_pause_until;
         if accepting {
             for l in &listeners {
                 fds.push(util::pollfd(l.listener.as_raw_fd(), libc::POLLIN));
@@ -1797,6 +1802,14 @@ fn mux_loop(
                             util::log_write("info", "mux wire recv recovered");
                         }
                         if chan.kind() == channel::KIND_FORWARD {
+                            // A straggler from a wire already condemned: the
+                            // engine was rebuilt for the NEXT wire, whose
+                            // channel ordinals restart at 1, so letting this
+                            // in would tombstone identifiers the new wire is
+                            // about to use.
+                            if reconnect.is_some() {
+                                continue;
+                            }
                             // RFC 0017: the far end's half of a forwarded
                             // TCP connection. A FAIL (the target refused)
                             // ends that one connection and becomes a notice
@@ -2046,13 +2059,41 @@ fn mux_loop(
             owners.dedup();
             listeners.clear();
             for owner in owners {
-                send_forward_notice(&mut conns, owner, true, &text);
+                if let Some(i) = pending_forward_acks.iter().position(|(o, _)| *o == owner) {
+                    // Still waiting for its ack: the request simply fails.
+                    pending_forward_acks.remove(i);
+                    util::log_write("warn", &format!("forward request refused: {text}"));
+                    if let Some(c) = conns.iter_mut().find(|c| c.conn_id == owner) {
+                        let ack = ForwardAck { ok: false, text: text.clone() };
+                        let _ = send_mux_frame(c, MuxTag::ForwardAck, &ack.encode());
+                    }
+                } else {
+                    send_forward_notice(&mut conns, owner, true, &text);
+                }
             }
         }
+        // Requests bound while the far end had not yet said whether it
+        // serves forwarding are acked once it has — or after a bounded
+        // wait, so a wire that is down does not hold an invocation up (its
+        // connections wait in the listen queue instead).
+        pending_forward_acks.retain(|&(owner, deadline)| {
+            if remote_forward != Some(true) && now < deadline {
+                return true;
+            }
+            if let Some(c) = conns.iter_mut().find(|c| c.conn_id == owner) {
+                let ack = ForwardAck { ok: true, text: String::new() };
+                let _ = send_mux_frame(c, MuxTag::ForwardAck, &ack.encode());
+            }
+            false
+        });
         if accepting
             && (listen_base..pump_base).any(|i| fds[i].revents & libc::POLLIN != 0)
+            && forward::accept_pending(&listeners, &mut fwd_mux, &mut fwd_pump)
         {
-            forward::accept_pending(&listeners, &mut fwd_mux, &mut fwd_pump);
+            // An accept that failed leaves its listener readable: stop
+            // polling the listeners for a second rather than spin the loop
+            // that also carries every session.
+            accept_pause_until = now_ms() + 1_000;
         }
         if reconnect.is_none() {
             fwd_pump.service(&mut fwd_mux, &fds[pump_base..]);
@@ -2211,12 +2252,13 @@ fn mux_loop(
                         }
                     }
                     MuxSessionVerb::ForwardAdd(payload) => {
-                        // FDR 0023: bind every listener or none, and answer
-                        // at once — the bind result is local, so a missing
-                        // ack can only mean a daemon too old to know the
-                        // verb. A far end that does not serve the kind is
-                        // refused here when already known, and by a fatal
-                        // notice later when it is learned.
+                        // FDR 0023: bind every listener or none. A bind
+                        // failure, and a far end already known not to serve
+                        // the kind, are answered at once; a success is
+                        // answered once the far end has said it serves the
+                        // kind (bounded — see `pending_forward_acks`). The
+                        // answer never waits on more than that, so a missing
+                        // ack means a daemon too old to know the verb.
                         let bound = match forward::decode_specs(&payload) {
                             None => Err("malformed forward request".to_string()),
                             Some(_) if conns[i].holds_forwards => {
@@ -2229,7 +2271,6 @@ fn mux_loop(
                         };
                         let ack = match bound {
                             Ok(bound) => {
-                                let mut text = String::new();
                                 for l in &bound {
                                     util::log_write(
                                         "info",
@@ -2242,21 +2283,34 @@ fn mux_loop(
                                                 .map_or_else(|| "?".to_string(), |p| p.to_string()),
                                         ),
                                     );
-                                    text.push_str(&l.spec.bind_label());
-                                    text.push('\n');
                                 }
                                 listeners.extend(bound);
                                 conns[i].holds_forwards = true;
                                 state.add_hold();
                                 log_ref_change("+forward-hold", conns[i].peer_pid, &state);
-                                ForwardAck { ok: true, text }
+                                if remote_forward == Some(true) {
+                                    Some(ForwardAck { ok: true, text: String::new() })
+                                } else {
+                                    // The far end has not answered yet: the
+                                    // ack waits for it (the pass above), so
+                                    // "it does not serve forwarding" is the
+                                    // request's error, not a later surprise.
+                                    pending_forward_acks.push((
+                                        conns[i].conn_id,
+                                        now.saturating_add(FORWARD_ANSWER_WAIT_MS),
+                                    ));
+                                    None
+                                }
                             }
                             Err(text) => {
                                 util::log_write("warn", &format!("forward request refused: {text}"));
-                                ForwardAck { ok: false, text }
+                                Some(ForwardAck { ok: false, text })
                             }
                         };
-                        let _ = send_mux_frame(&mut conns[i], MuxTag::ForwardAck, &ack.encode());
+                        if let Some(ack) = ack {
+                            let _ =
+                                send_mux_frame(&mut conns[i], MuxTag::ForwardAck, &ack.encode());
+                        }
                     }
                     MuxSessionVerb::Close(payload) => {
                         if let Some(s) = conns[i].session.take() {
@@ -2363,6 +2417,9 @@ fn mux_loop(
                             &format!("mux wire reconnected peer={peer} (attempt {})", r.attempt),
                         );
                         conn = new_conn;
+                        // A fresh engine for the fresh wire (RFC 0017 §8):
+                        // nothing the old wire said may name a channel here.
+                        fwd_mux = forward::ForwardMux::new_client();
                         conn_state = MuxConnState::Connected;
                         reconnect = None;
                         // A fresh wire: immediate first heartbeat (which
@@ -2899,10 +2956,16 @@ fn connect_matching(
 // The client half of forwarding (FDR 0023): register an invocation's `-L`
 // forwards with the destination's endpoint and hold them.
 
-/// How long the client waits for the daemon's `ForwardAck`. The daemon
-/// answers from its own bind results, without the wire, so anything slower
-/// than this is a daemon that does not know the verb.
-const FORWARD_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// How long the daemon holds a forward request's ack for the far end to say
+/// whether it serves forwarding (RFC 0017 §7). Normally milliseconds after
+/// the wire comes up; past this the request is acked anyway — the wire is
+/// down or slow, and connections wait in the listen queue for it.
+const FORWARD_ANSWER_WAIT_MS: u64 = 4_000;
+
+/// How long the client waits for the daemon's `ForwardAck`: the daemon's own
+/// bounded wait ([`FORWARD_ANSWER_WAIT_MS`]) plus slack. Anything slower is
+/// a daemon that does not know the verb.
+const FORWARD_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An invocation's live `-L` forwards: the IPC connection whose lifetime IS
 /// theirs. Dropping it (or the process dying) closes the listeners and

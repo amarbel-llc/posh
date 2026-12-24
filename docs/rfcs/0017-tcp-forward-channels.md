@@ -203,6 +203,14 @@ instruction.
   MUST close its TCP socket and discard what it has buffered for the channel.
 - CLOSE and FAIL are terminal: a receiver MUST discard later instructions on
   the identifier.
+- A terminal has no acknowledgement field, so it is confirmed by an answer:
+  an endpoint that receives CLOSE or FAIL on a channel it still holds MUST
+  send one CLOSE back. The sender of a terminal MUST retransmit it, on its
+  backed-off retransmission cadence, until it receives a terminal on the
+  identifier, and MAY give up after a bounded number of attempts (the peer
+  may never have seen the channel). Without this, a terminal lost during an
+  outage would leave the far half of an idle connection open for the life of
+  the peer.
 - A retired identifier is remembered (RFC 0011 §3.3). An endpoint that
   receives a non-terminal instruction on a retired identifier MUST answer it
   with CLOSE carrying its final `send_base` and `recv_ack`. This is what ends
@@ -324,10 +332,12 @@ on both sides (`remote::mux::forward_e2e::`).
   `a_failed_target_fails_that_channel_only_and_carries_the_reason`,
   `the_channel_bound_and_a_disabled_server_answer_fail`, and end to end
   `a_dead_remote_port_fails_that_connection_only_and_says_why`. Abort:
-  `an_abort_reaches_the_peer_as_a_reasonless_close`.
-- Negotiation (§7): a server without `TCP_FORWARD` is never sent an OPEN, and
-  the client reports forwarding as unsupported, naming the build:
-  `a_remote_that_does_not_serve_forwarding_is_reported_by_its_build`.
+  `an_abort_reaches_the_peer_as_a_reasonless_close`, and a terminal lost in
+  an outage: `a_close_lost_in_an_outage_is_retransmitted_until_the_peer_answers`.
+- Negotiation (§7): against a server without `TCP_FORWARD` the client
+  refuses the request, naming the build, listens on nothing and so opens no
+  channel: `a_remote_that_does_not_serve_forwarding_is_reported_by_its_build`.
+  (The test reads the client's side; it does not inspect the server's log.)
 - Roaming and rebuild (§8):
   `a_forward_survives_the_client_changing_address_mid_connection`,
   `the_listener_survives_a_rebuilt_wire_and_a_new_connection_works`.

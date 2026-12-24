@@ -276,8 +276,13 @@ const DRAIN_MAX: usize = 128 * 1024;
 /// RFC 0011 §9.2: the retransmission interval doubles per unanswered
 /// timeout, at most this many times.
 const BACKOFF_SHIFT_MAX: u32 = 3;
-/// How often a terminal (CLOSE/FAIL) is sent before the channel retires.
-const TERM_RETRANSMITS: u32 = 4;
+/// How often a terminal (CLOSE/FAIL) is sent, on the backed-off cadence,
+/// before the channel retires unanswered. A peer that still has the channel
+/// answers the first one it receives with its own CLOSE, which retires us at
+/// once; the quota only bounds the wait for a peer that never does (it never
+/// saw the OPEN, or is gone). Sized to outlast an outage of over a minute at
+/// the 1 s RTO clamp, so an idle far half is not orphaned by a roam.
+const TERM_RETRANSMITS: u32 = 12;
 /// RFC 0011 §3.3 closed-identifier memory.
 const CLOSED_CHANNEL_MEMORY: usize = 256;
 /// Pure acknowledgements that repeat the same offset before the sender
@@ -392,6 +397,15 @@ impl Chan {
         self.next_send == self.out.base()
             && self.next_send < self.out.end_offset()
             && self.window_limit() <= self.next_send
+    }
+
+    /// Something of ours is out and unanswered, so the retransmission timer
+    /// must run: data, an EOF, the OPEN, or a closed window we must probe.
+    fn wants_timer(&self) -> bool {
+        self.inflight() > 0
+            || (self.eof_sent && !self.eof_acked)
+            || self.open_unconfirmed
+            || self.window_blocked()
     }
 
     /// §5: both streams ended and were acknowledged, and nothing is owed.
@@ -602,12 +616,12 @@ impl ForwardMux {
     /// Applies one inbound `forward` instruction.
     pub fn on_instruction(&mut self, id: ChannelId, payload: &[u8], now: u64, rto: u64) -> Vec<FwdEvent> {
         let mut events = Vec::new();
-        let known = self.chans.iter().any(|c| c.id == id)
-            || self.closed.iter().any(|t| t.id == id);
         let p = match ForwardPayload::decode(payload) {
             Ok(p) => p,
             Err(PayloadError::Truncated) => return events,
             Err(PayloadError::BadOpen) => {
+                let known = self.chans.iter().any(|c| c.id == id)
+                    || self.closed.iter().any(|t| t.id == id);
                 if self.role == Role::Server && !known {
                     self.tombstone(id, FWD_FLAG_FAIL, clamp_reason("malformed open"), true, 0, 0);
                 }
@@ -717,7 +731,9 @@ impl ForwardMux {
                 let reason = (p.flags & FWD_FLAG_FAIL != 0)
                     .then(|| String::from_utf8_lossy(&p.data).into_owned());
                 let c = self.chans.remove(idx);
-                self.tombstone(id, FWD_FLAG_CLOSE, Vec::new(), false, c.out.end_offset(), c.recv_ack());
+                // Answer once (`echo_due`): the closing side retransmits its
+                // terminal until it hears one back on the identifier.
+                self.tombstone(id, FWD_FLAG_CLOSE, Vec::new(), true, c.out.end_offset(), c.recv_ack());
                 events.push(FwdEvent::Closed { id, reason });
             }
             self.after_ack(acked, cut, now, rto);
@@ -824,6 +840,9 @@ impl ForwardMux {
                         }
                         .encode(),
                     ));
+                    if fire && self.congestion {
+                        ch.retx_streak = ch.retx_streak.saturating_add(1);
+                    }
                     ch.term_sends += 1;
                     ch.send_due = false;
                     ch.timer = Some(now);
@@ -838,11 +857,7 @@ impl ForwardMux {
             }
 
             // The retransmission timer.
-            let wants_timer = ch.inflight() > 0
-                || (ch.eof_sent && !ch.eof_acked)
-                || ch.open_unconfirmed
-                || ch.window_blocked();
-            if !wants_timer {
+            if !ch.wants_timer() {
                 ch.timer = None;
             } else if let Some(t) = ch.timer {
                 if now.saturating_sub(t) >= util::backoff(rto, ch.retx_streak, BACKOFF_SHIFT_MAX) {
@@ -914,12 +929,7 @@ impl ForwardMux {
                     break;
                 }
             }
-            if ch.timer.is_none()
-                && (ch.inflight() > 0
-                    || (ch.eof_sent && !ch.eof_acked)
-                    || ch.open_unconfirmed
-                    || ch.window_blocked())
-            {
+            if ch.timer.is_none() && ch.wants_timer() {
                 ch.timer = Some(now);
             }
             i += 1;
@@ -1151,7 +1161,7 @@ impl ForwardPump {
             if let Some(reason) = reason {
                 notices.push(ForwardNotice {
                     owner: c.owner,
-                    text: format!("forward {}: the remote host {reason}", c.label),
+                    text: format!("forward {}: the remote host says: {reason}", c.label),
                 });
             }
         }
@@ -1235,7 +1245,17 @@ pub fn bind_all(specs: &[ForwardSpec], owner: u64) -> std::result::Result<Vec<Fo
 
 /// Client end: accepts everything pending on the listeners and opens a
 /// channel for each connection. A connection past the §6 bound is closed.
-pub fn accept_pending(listeners: &[ForwardListener], mux: &mut ForwardMux, pump: &mut ForwardPump) {
+///
+/// Returns whether an accept failed for a reason other than "nothing
+/// pending" (out of descriptors, say). The listener stays readable in that
+/// state, so the caller must stop polling the listeners for a moment or its
+/// loop would spin.
+pub fn accept_pending(
+    listeners: &[ForwardListener],
+    mux: &mut ForwardMux,
+    pump: &mut ForwardPump,
+) -> bool {
+    let mut failed = false;
     for l in listeners {
         loop {
             match l.listener.accept() {
@@ -1253,10 +1273,21 @@ pub fn accept_pending(listeners: &[ForwardListener], mux: &mut ForwardMux, pump:
                     }
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    // Out of descriptors and the like: the pending connection
+                    // stays in the queue.
+                    util::log_write(
+                        "warn",
+                        &format!("forward {}: accept failed: {e}", l.spec.bind_label()),
+                    );
+                    failed = true;
+                    break;
+                }
             }
         }
     }
+    failed
 }
 
 type ConnectResult = (ChannelId, std::result::Result<TcpStream, String>);
@@ -1289,12 +1320,23 @@ impl ForwardConnector {
         self.pending
     }
 
+    /// Starts one connect. A thread that cannot be started is that
+    /// connection's failure, reported like any other: this loop carries
+    /// every session on the connection and must not panic for one of them.
+    /// Threads are bounded by the channel bound (one per open channel, and
+    /// each ends within [`CONNECT_TIMEOUT`] per address).
     pub fn start(&mut self, id: ChannelId, host: String, port: u16) {
-        self.pending += 1;
         let tx = self.tx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send((id, connect_target(&host, port)));
-        });
+        let fail = self.tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("posh-forward-connect".to_string())
+            .spawn(move || {
+                let _ = tx.send((id, connect_target(&host, port)));
+            });
+        self.pending += 1;
+        if let Err(e) = spawned {
+            let _ = fail.send((id, Err(format!("could not start a connection: {e}"))));
+        }
     }
 
     /// Hands finished connects to the pump, or fails their channels.
@@ -1793,6 +1835,37 @@ mod tests {
             step(&mut c, &mut s, &mut link, now);
         }
         assert_eq!(c.channel_count(), 0);
+    }
+
+    /// An abort whose first CLOSEs are all lost (an outage) still reaches the
+    /// peer: the closing side keeps retransmitting until the peer answers,
+    /// so an idle far half is not left open.
+    #[test]
+    fn a_close_lost_in_an_outage_is_retransmitted_until_the_peer_answers() {
+        let (mut c, mut s) = (ForwardMux::new_client(), ForwardMux::new_server(true));
+        let mut link = Link::clean();
+        let id = c.open("target", 80).unwrap();
+        step(&mut c, &mut s, &mut link, 0);
+        c.abort(id);
+        // The outage: six CLOSEs go nowhere.
+        let mut lost = 0;
+        let mut now = 1u64;
+        while lost < 6 {
+            lost += c.outgoing(now, RTO).len();
+            now += RTO;
+            assert!(now < 60_000, "the closing side stopped retransmitting after {lost}");
+        }
+        assert_eq!((c.channel_count(), s.channel_count()), (1, 1), "neither side gave up");
+        // The link returns: the next CLOSE lands, the peer answers once, and
+        // both sides retire.
+        let mut closed = Vec::new();
+        while s.channel_count() > 0 || c.channel_count() > 0 {
+            let (_, se) = step(&mut c, &mut s, &mut link, now);
+            closed.extend(se);
+            now += RTO;
+            assert!(now < 120_000, "the close never completed");
+        }
+        assert_eq!(closed, vec![FwdEvent::Closed { id, reason: None }]);
     }
 
     #[test]

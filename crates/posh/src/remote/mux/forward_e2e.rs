@@ -138,7 +138,7 @@ impl Rig {
             &self.key,
             &mut |_| panic!("the daemon is live; nothing to spawn"),
             Duration::from_secs(8),
-            Duration::from_secs(4),
+            Duration::from_secs(10),
             specs,
         )
     }
@@ -390,8 +390,10 @@ fn megabytes_cross_both_ways_under_loss_while_the_terminal_stays_responsive() {
     );
     let line = rig.status();
     assert!(!line.contains("fwd_retx=0 ") && !line.ends_with("fwd_retx=0"), "{line}");
+    // Probes are re-sent every 100 ms, so a lost one costs about that; a
+    // keystroke queued behind the transfer would cost seconds.
     assert!(
-        worst_ms < 2_000,
+        worst_ms < 1_000,
         "a keystroke waited {worst_ms} ms behind the transfer"
     );
     eprintln!(
@@ -617,26 +619,32 @@ fn a_taken_local_port_is_an_error_naming_it_and_nothing_is_forwarded() {
 fn a_remote_that_does_not_serve_forwarding_is_reported_by_its_build() {
     let rig = Rig::start("fwdold", None, false);
     let svc = http_service("unreachable");
+    // A session ref keeps the endpoint up across the refused requests (a
+    // refused request leaves nothing holding it).
+    let keep = ensure_mux_conn(
+        &rig.dir,
+        &rig.key,
+        &mut |_| panic!("the daemon is live"),
+        Duration::from_secs(8),
+    )
+    .unwrap();
 
-    // Asked before the far end's identity is known, the request is granted
-    // locally and then withdrawn with a fatal notice; asked after, it is
-    // refused outright. Either way the user is told, with the build.
+    // Asked the moment the endpoint is up, before the far end's identity can
+    // have arrived: the answer waits for it, so the refusal is the request's
+    // own error (nothing is announced and then withdrawn) and names the
+    // build.
     let build = env!("POSH_BUILD");
-    match rig.forward(&[spec(free_port(), svc)]) {
-        Ok(mut handle) => {
-            let event = handle.next_event(Duration::from_secs(10)).expect("a fatal notice");
-            let ForwardEvent::Notice { fatal, text } = event else {
-                panic!("expected a notice, got {event:?}");
-            };
-            assert!(fatal, "{text}");
-            assert!(text.contains("does not offer TCP forwarding") && text.contains(build), "{text}");
-        }
-        Err(e) => {
-            let text = e.to_string();
-            assert!(text.contains("does not offer TCP forwarding") && text.contains(build), "{text}");
-        }
-    }
+    let first = free_port();
+    let text = rig
+        .forward(&[spec(first, svc)])
+        .err()
+        .expect("refused, not granted and then withdrawn")
+        .to_string();
+    assert!(text.contains("does not offer TCP forwarding") && text.contains(build), "{text}");
+    TcpListener::bind(("127.0.0.1", first)).expect("the listener bound meanwhile was dropped");
     rig.wait_status("the far end's identity", |l| !l.contains("remote=unknown"));
+    // The remote peer was never sent a forward (RFC 0017 §7).
+    assert!(rig.status().contains("fwd_tx=0"));
     let local = free_port();
     let text = rig
         .forward(&[spec(local, svc)])
@@ -646,6 +654,7 @@ fn a_remote_that_does_not_serve_forwarding_is_reported_by_its_build() {
     assert!(text.contains("does not offer TCP forwarding") && text.contains(build), "{text}");
     assert!(rig.status().contains("forwards=0"));
     TcpListener::bind(("127.0.0.1", local)).expect("nothing is listening for it");
+    drop(keep);
     rig.finish();
 }
 

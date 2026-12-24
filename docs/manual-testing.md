@@ -232,7 +232,7 @@ $P mux ls --raw                                  # the endpoint's line
 - [ ] Dead target: `$P -N -L 5174:127.0.0.1:59999 otherhost` (nothing listens
       on 59999 there), then `curl http://127.0.0.1:5174/`. `curl` fails at once
       and the `-N` terminal prints `posh: forward 127.0.0.1:5174: the remote
-      host could not connect to 127.0.0.1:59999: Connection refused …`. The
+      host says: could not connect to 127.0.0.1:59999: Connection refused …`. The
       first forward still answers.
 - [ ] Taken port: run the same `-N -L 5173:…` twice. The second prints
       `cannot listen on 127.0.0.1:5173: Address already in use …` and

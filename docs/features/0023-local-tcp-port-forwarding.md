@@ -54,9 +54,9 @@ included). They are then closed, and so is every connection through them.
 
 The operator's case: two ports, no terminal, survives roaming.
 
-    $ posh -N -L 5173:127.0.0.1:5173 -L 8790:127.0.0.1:8790 sasha@box
-    posh: forwarding 127.0.0.1:5173 -> 127.0.0.1:5173 on sasha@box
-    posh: forwarding 127.0.0.1:8790 -> 127.0.0.1:8790 on sasha@box
+    $ posh -N -L 5173:127.0.0.1:5173 -L 8790:127.0.0.1:8790 user@box
+    posh: forwarding 127.0.0.1:5173 -> 127.0.0.1:5173 on user@box
+    posh: forwarding 127.0.0.1:8790 -> 127.0.0.1:8790 on user@box
     ^C
 
 The same forwards for the life of a session's viewport:
@@ -72,7 +72,7 @@ A local port that is taken. Nothing is forwarded, and posh says so:
 A remote port nobody listens on. That one connection is closed; the other
 forward, and any session, carry on:
 
-    posh: forward 127.0.0.1:8790: the remote host could not connect to 127.0.0.1:8790: Connection refused (os error 111)
+    posh: forward 127.0.0.1:8790: the remote host says: could not connect to 127.0.0.1:8790: Connection refused (os error 111)
 
 A server that is too old, or whose host turned forwarding off:
 
@@ -110,7 +110,7 @@ A server that is too old, or whose host turned forwarding off:
   refused. A new connection works as soon as the wire is back.
 - **Flow control** is per connection, in both directions: each end advertises
   how much it will buffer (256 KiB), and stops reading its own TCP socket when
-  its unsent buffer is full, so a slow reader slows the sender instead of
+  its buffer of unacknowledged bytes is full, so a slow reader slows the sender instead of
   growing memory. Session traffic is sent ahead of forward data in every pass
   of the endpoint's loop, and forward data is cut into small instructions, so
   a download does not sit in front of a keystroke.
@@ -241,7 +241,7 @@ The exposure is `ssh -L`'s, stated plainly:
   UDP, no unix sockets. RFC 0017 reserves the identifier space for `-R`.
 - **In a session, per-connection failures are not shown while the viewport
   is open.** They go to the endpoint's log (`<base>/mux/<key>.log`) at once
-  and are printed when the viewport ends: the viewport owns the terminal and
+  and are printed when posh exits (posh#266): the viewport owns the terminal and
   there is no notice surface for the endpoint to draw on yet. Under `-N` they
   go to stderr as they happen. Setup errors are printed before the terminal
   is taken over, in both modes.
@@ -286,7 +286,8 @@ adds is on the surfaces that exist:
   `fwd_channels=`, `fwd_tx=` and `fwd_rx=`; its log gains a line per channel
   opened and per failed connect.
 
-Not built: a line when a connection sits window-blocked for seconds. What
+Not built: a line when a connection sits window-blocked for seconds (noted
+on posh#266, with the other things a user is not yet told). What
 would be worth measuring if posh grew a metrics sink: forwards open, bytes
 each way, retransmitted bytes, and time spent window-blocked.
 
@@ -318,6 +319,7 @@ network change. The first use on a real host is that test.
   response this rides on. **FDR 0014**: the mux endpoint, and the agent
   serviceability rule `-N` deliberately stays outside of.
 - **posh#264**: the request and its acceptance list.
-- Follow-ups to file with the landing: remote and dynamic forwards; forward
-  notices in the session viewport; the `agent/sock` election and endpoints
-  that cannot serve; moving the `agent` kind onto the forward stream engine.
+- Follow-ups: posh#265 (remote and dynamic forwards), posh#266 (forward
+  notices in the session viewport), posh#267 (the `agent/sock` election and
+  endpoints that cannot serve), posh#268 (the lossy-link stream test pointed
+  at agent channels, then whether the `agent` kind moves onto this engine).

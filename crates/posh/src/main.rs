@@ -138,7 +138,11 @@ fn exit_with_attach_end(end: Option<picker::AttachEnd>) -> Result<()> {
         }
     }
     match end {
-        picker::AttachEnd::Ended { code, .. } if code != 0 => std::process::exit(code),
+        picker::AttachEnd::Ended { code, .. } if code != 0 => {
+            // This exit skips `main`'s tail (FDR 0023 forward notices).
+            report_session_forward_notices();
+            std::process::exit(code)
+        }
         _ => Ok(()),
     }
 }
@@ -2535,13 +2539,15 @@ mod tests {
         let e = cmd_forward_only(&args(&["box"]), &[], &flag).unwrap_err().to_string();
         assert!(e.contains("-N needs at least one -L forward"), "{e}");
         for session_target in ["box:dev", "user@box:grp/dev", ":dev"] {
-            let e = cmd_forward_only(&args(&[session_target]), &[spec.clone()], &flag)
+            let e = cmd_forward_only(&args(&[session_target]), std::slice::from_ref(&spec), &flag)
                 .unwrap_err()
                 .to_string();
             assert!(e.contains("-N takes a host, not a session"), "{session_target}: {e}");
         }
         for rest in [args(&[]), args(&["box", "extra"])] {
-            let e = cmd_forward_only(&rest, &[spec.clone()], &flag).unwrap_err().to_string();
+            let e = cmd_forward_only(&rest, std::slice::from_ref(&spec), &flag)
+                .unwrap_err()
+                .to_string();
             assert!(e.starts_with("usage: posh -N -L"), "{e}");
         }
     }
