@@ -154,7 +154,8 @@ person.
 | `failed` | The endpoint could not be read or written; `text` says why. |
 
 A receiver MUST treat an unknown code as `failed`. A client MAY collapse
-`denied`, `timeout` and `muted` into `denied` (FDR 0024 Q7).
+`denied`, `timeout` and `muted` into `denied`; the operator ruled that posh's
+own client sends the distinct codes (FDR 0024 Q7, 2026-12-26).
 
 ### 6. Limits
 
