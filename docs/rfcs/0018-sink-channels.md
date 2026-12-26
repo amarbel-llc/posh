@@ -179,8 +179,8 @@ RFC 0001's capability registry would gain:
   `SERVER_IDENT` request (RFC 0013 §3). A server that implements this
   document answers with its entry on the frame that carries its identity.
 - A server MUST NOT create its socket for callers, and MUST NOT open `sink`
-  channels, on a connection whose client sent no `SINK` entry. Its callers
-  are told the client's build (from `CLIENT_IDENT`, RFC 0014 §1) and that it
+  channels, on a connection whose client sent no `SINK` entry. A caller
+  finds no socket, and the tool reports from that alone that the connection
   does not offer the feature.
 - A server MUST NOT open a channel for an `op` the client's entry does not
   list; it refuses its caller with `off` itself.
@@ -212,8 +212,8 @@ viewport already holds (`MuxTag`, `remote/mux.rs`). Two tags would be added:
 
 - The endpoint MUST send a request to exactly one viewport and MUST apply the
   first `SinkAnswer` for its id; later ones are ignored.
-- The endpoint sends `SinkAsk` with a zero-length body for an id to withdraw
-  it (§4).
+- The endpoint sends `SinkAsk` with a body that holds only the request id to
+  withdraw that request (§4).
 - A viewport that does not know the tags is an older build; the endpoint
   MUST NOT count it as able to ask. (The hello exchange of the local socket
   carries the build; the implementing change says how it is read.)

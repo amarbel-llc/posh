@@ -3,7 +3,7 @@ status: proposed
 date: 2026-12-24
 promotion-criteria: "DESIGN ONLY (posh#269). Nothing here is built. To
   `experimental`: the commit that lands the first working version, groomed
-  from this record. The operator ruled on its seven questions on
+  from this record (posh#272). The operator ruled on its seven questions on
   2026-12-26 (all recommendations accepted)."
 ---
 
@@ -34,8 +34,12 @@ User stories (from posh#269):
 Words used below. The **local machine** is where the posh client runs and
 where the operator sits. The **remote host** is where the session's programs
 run. The **viewport** is one running posh client drawing one session on the
-operator's terminal. The **endpoint** is the local mux daemon that owns the
-roaming connection to one host (FDR 0014).
+operator's terminal. The **mux endpoint** is the local mux daemon that owns the
+roaming connection to one host (FDR 0014); where "the endpoint" does
+something below, it is this daemon. A **sink endpoint** is something else:
+the name of the thing a request reads or writes. Here there is one,
+`pasteboard`, and it is always written as an argument (`<endpoint>`) or by
+its name.
 
 ## What exists today, and why it is not enough
 
@@ -165,7 +169,9 @@ Rules of the prompt:
   a password manager's "concealed" mark, the prompt says so in a warning
   line, and *Allow once* asks a second time. (macOS only, through `tacky
   paste --list`; see Limitations.)
-- **It fits one screen:** at most 18 rows, and it never scrolls.
+- **It fits one screen** and never scrolls: at most 24 rows with the full
+  6-line preview (the drawing above shows one line of text in 18 rows). On a
+  shorter terminal the preview gives up lines first.
 - **`Esc` is "not now".** The prompt closes, the banner stays, the clock
   keeps running.
 
@@ -207,9 +213,12 @@ One of these, as the exit status and one line:
 | `denied by the operator` | 1 | Deny |
 | `nobody answered within 30 s` | 1 | the clock ran out |
 | `refused: the operator asked not to be asked again from this host` | 1 | after "stop asking" |
-| `busy: another pasteboard request is waiting; try again` | 1 | flood bound (below) |
+| `busy: too many pasteboard requests right now; try again` | 1 | flood bound, or the short pause after a Deny (below) |
 | `no posh client is attached to this host to ask` | 3 | no viewport |
-| `the client runs posh X, which does not offer the pasteboard (it predates posh#NNN, or POSH_PASTEBOARD is off there)` | 3 | old or switched-off client |
+| `this connection does not offer the pasteboard (the operator's posh is older, or the feature is switched off)` | 3 | no socket: an old client, or `POSH_PASTEBOARD=off` on either side |
+| `reads are switched off on the operator's machine` | 3 | `posh paste` under the default `POSH_PASTEBOARD=write` |
+| `too large: the limit is 1 MiB` | 3 | the local machine refused the size |
+| `the operator's posh does not know this request` | 3 | a newer remote asked for something this client does not have |
 | `the pasteboard holds no text` | 3 | read of an image or an empty pasteboard |
 | `the local pasteboard tool failed: <its error>` | 3 | the helper exited non-zero |
 
@@ -222,7 +231,7 @@ nobody answered). (Ruled under Q7.)
 | Lever | Where | Proposed default | Effect |
 |---|---|---|---|
 | `POSH_PASTEBOARD` | local machine | `write` (Q1) | `off`: refuse everything, advertise nothing. `write`: writes are prompted, reads refused. `read-write`: both prompted. |
-| `POSH_PASTEBOARD=0` | remote host | unset | The remote peer does not create the socket. The commands fail with exit 3. Read at each connect, so it needs no deploy. |
+| `POSH_PASTEBOARD=off` | remote host | unset | The remote peer does not create the socket. The commands fail with exit 3. Read at each connect, so it needs no deploy. |
 | `POSH_COPY_CMD`, `POSH_PASTE_CMD` | local machine | auto (Q6) | The program that sets or reads the pasteboard. |
 | `POSH_PASTEBOARD_TIMEOUT` | local machine | `30` | Seconds until "nobody answered". |
 | `POSH_OSC52` | local machine | under the grants (Q4) | By default an OSC 52 write from a host goes under the same grants and prompt. One setting restores today's silent forwarding; its value names are for the implementing issue. |
