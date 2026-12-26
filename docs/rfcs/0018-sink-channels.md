@@ -10,7 +10,8 @@ date: 2026-12-24
 This document proposes a fourth channel kind for the RFC 0011 envelope:
 `sink` (kind 3), by which a program on the **server** host asks the
 **client** host to read from, or write to, a named endpoint on the client's
-side. This revision names one endpoint, `pasteboard`. One channel carries one
+side. One endpoint is built in, `pasteboard` (FDR 0024); others are named by
+a URI scheme the client lists (§10, FDR 0025). One channel carries one
 request and its answer. The document specifies the open body, the exchange,
 the refusal reasons, the limits, the capability entry (`SINK`) by which the
 server learns that the client serves the kind, and the two local messages by
@@ -96,7 +97,7 @@ Present if and only if OPEN is set:
 
   | Key | Name | Meaning |
   |---|---|---|
-  | 1 | `endpoint` | REQUIRED. The endpoint's name. This revision defines `pasteboard`. An unknown name MUST be answered with FAIL `unsupported`. |
+  | 1 | `endpoint` | REQUIRED. The endpoint's name: `pasteboard`, or an address of the form `scheme:rest` (§10). An unknown name or scheme MUST be answered with FAIL `unsupported`. |
   | 2 | `session` | The session the caller says it runs in (`$POSH_SESSION`), if any. |
   | 3 | `program` | The caller's program name as the server host reports it. |
   | 4 | `label` | A short note from the caller. |
@@ -173,7 +174,7 @@ RFC 0001's capability registry would gain:
 
 | ID | Name | Sent by | Payload | Meaning |
 |---|---|---|---|---|
-| 26 | `SINK` | both | client: ≥ 2 bytes; server: 1 byte | Client entry: a version byte (`1`), then one byte of `op` bits the client serves (`0x01` WRITE, `0x02` READ) for the `pasteboard` endpoint; later versions append fields a reader ignores. Server entry: the version byte it will speak. |
+| 26 | `SINK` | both | client: ≥ 2 bytes; server: 1 byte | Client entry: a version byte (`1`), then one byte of `op` bits the client serves (`0x01` WRITE, `0x02` READ) for the `pasteboard` endpoint, then OPTIONALLY the scheme list of §10; a reader ignores bytes after what it knows. Server entry: the version byte it will speak. |
 
 - A client that serves the kind sends its entry wherever it sends the
   `SERVER_IDENT` request (RFC 0013 §3). A server that implements this
@@ -224,6 +225,38 @@ These messages never leave the client host. They are specified here because
 a viewport and an endpoint of different builds meet on one machine
 (`just debug-posh-builds`).
 
+### 10. Named endpoints
+
+FDR 0025 extends the kind from the pasteboard to endpoints named by an
+address. Nothing in §2, §4, §5, §6, §8 or §9 changes.
+
+- An address is `scheme:rest`. `scheme` is 1 to 16 bytes of `a-z`, `0-9` and
+  `-`, starting with a letter. `rest` is UTF-8 with no control characters.
+  The whole address is at most 255 bytes (the field limit of §3).
+  `pasteboard:` and the bare name `pasteboard` are the same endpoint.
+- A client interprets only the scheme. What `rest` means belongs to whatever
+  serves that scheme on the client's host.
+- **The scheme list.** A client that serves named endpoints appends to its
+  `SINK` entry, after the two bytes of §7:
+
+      | n: u8 | n × ( len: u8 | scheme: len bytes | ops: u8 ) |
+
+  `ops` uses §7's bits. A client that serves none appends nothing; a missing
+  list and `n = 0` mean the same.
+- A server MUST NOT open a channel for a scheme the list does not hold, or
+  for an `op` its entry does not carry; it refuses its caller with `off`
+  itself.
+- **Looking before asking.** To show the user what an address names, a client
+  MAY look the address up before its policy has admitted the request. This
+  is the one exception to §4's "MUST NOT touch the endpoint", and it is
+  bounded: the lookup MUST NOT change the endpoint, and nothing learned from
+  it (not that the address exists, not a size, not an error) may reach the
+  server before admission. A failed lookup MUST be answered with a code the
+  server cannot tell from a user's refusal.
+- After admission, an endpoint that refuses or fails is answered with FAIL
+  `failed`.
+- The limits of §6 apply per connection across all endpoints together.
+
 ## Security Considerations
 
 - **The trust boundary is RFC 0011's.** Channels ride inside the AEAD seal.
@@ -259,9 +292,13 @@ once; a withdrawn request on CLOSE and on a rebuilt wire; a client without
 - An older client discards kind 3; §7 keeps a server from opening any. An
   older server never opens one and ignores the client's entry.
 - `type`, the field keys, the `op` bits of the capability payload and the
-  capability's version byte are the extension points. FDR 0024's part 2
-  (endpoints beyond the pasteboard) is expected to add endpoint names and, if
-  an endpoint needs it, field keys; it is not expected to change §2 or §4.
+  capability's version byte are the extension points.
+- Named endpoints (§10, FDR 0025) use them and nothing else: an appended
+  scheme list in the capability payload, and addresses in the existing
+  `endpoint` field. A client that knows only the pasteboard sends no list and
+  answers any other name with `unsupported`; a server that knows only the
+  pasteboard ignores the list's bytes and never sends another name. No new
+  capability id and no version bump.
 
 ## References
 
@@ -276,5 +313,6 @@ Normative:
 Informative:
 
 - FDR 0024: the remote pasteboard tool, the feature this contract serves.
+- FDR 0025: named sinks and sources, which §10 serves.
 - FDR 0004, FDR 0014: agent forwarding, the server-initiated precedent.
 - posh#269: the request.
