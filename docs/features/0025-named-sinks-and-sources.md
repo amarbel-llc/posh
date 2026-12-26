@@ -353,8 +353,9 @@ On the wire nothing new is needed beyond RFC 0018:
 | `troupe sink` for `xmpp:` and for carrying a `clown:` message; the sending identity; the mark on the body | **troupe** |
 | An MCP tool that wraps `posh sink` | **moxy** (as FDR 0024 says; not filed yet) |
 
-The owning repositories get one issue each that names this record. Their
-internals are theirs to design.
+The owning repositories have one issue each that names this record:
+setlist#21, troupe#121 and clown#394 (all filed 2026-12-26, none groomed).
+Their internals are theirs to design.
 
 ## Threat model
 
