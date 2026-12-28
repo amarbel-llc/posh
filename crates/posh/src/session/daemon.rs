@@ -2157,8 +2157,8 @@ fn daemon_main_with(
     let _ = listener.set_nonblocking(true);
     let _ = util::set_nonblocking(child.master);
 
-    let mut term = Terminal::with_scrollback(rows, cols, SCROLLBACK);
-    let mut clients: Vec<ClientConn> = Vec::new();
+    let term = Terminal::with_scrollback(rows, cols, SCROLLBACK);
+    let clients: Vec<ClientConn> = Vec::new();
     // Join argv with NUL (not spaces): the Tag::Info wire form, lossless for
     // arguments that contain spaces. github #18.
     let info_cmd = command.as_ref().map(|c| c.join("\0")).unwrap_or_default();

@@ -290,6 +290,10 @@ pub(super) struct ClientHandoff {
     last_input_ms: u64,
     pending_in: Vec<u8>,
     pending_out: Vec<u8>,
+    /// The newest frame number sent (0 for none): the new producer numbers
+    /// above it. The newest of all frames queued but not yet written is in
+    /// `pending_out`, so this is `current_num` after them.
+    frame_num: u64,
 }
 
 /// Everything but the descriptors.
@@ -340,6 +344,7 @@ impl State {
             w.u64(c.last_input_ms);
             w.bytes(&c.pending_in);
             w.bytes(&c.pending_out);
+            w.u64(c.frame_num);
         }
         w.0
     }
@@ -374,6 +379,7 @@ impl State {
                 last_input_ms: r.u64()?,
                 pending_in: r.bytes()?.to_vec(),
                 pending_out: r.bytes()?.to_vec(),
+                frame_num: r.u64()?,
             });
         }
         Ok(State {
@@ -541,7 +547,7 @@ impl Sender {
             cwd: v.cwd.to_string(),
             has_status: v.status.is_some(),
             fds: fds_inherited
-                .map(|f| f.iter().map(|&x| x as i32).collect())
+                .map(|f| f.to_vec())
                 .unwrap_or_default(),
             clients: v
                 .clients
@@ -554,6 +560,7 @@ impl Sender {
                     last_input_ms: c.last_input_ms,
                     pending_in: c.read_buf.pending().to_vec(),
                     pending_out: c.write_buf.clone(),
+                    frame_num: c.producer.as_ref().map_or(0, |p| p.current_num()),
                 })
                 .collect(),
         }
@@ -613,7 +620,8 @@ impl Sender {
         };
         let cfd = conn.as_raw_fd();
         let mut r = R(payload);
-        let parsed = (|| -> io::Result<(String, Vec<String>, Vec<(String, String)>)> {
+        type ExecRequest = (String, Vec<String>, Vec<(String, String)>);
+        let parsed = (|| -> io::Result<ExecRequest> {
             let exe = r.string()?;
             let n = r.u32()? as usize;
             let mut args = Vec::new();
@@ -718,8 +726,6 @@ pub(super) fn caretaker_status(conn: &UnixStream) -> Option<libc::c_int> {
 /// What the onlooker step found.
 #[derive(Debug)]
 pub(super) struct Verified {
-    pub old_build: String,
-    pub dump_bytes: usize,
     pub dump_equal: bool,
     pub text_equal: bool,
 }
@@ -756,7 +762,7 @@ fn expect(conn: &UnixStream, kind: u8) -> io::Result<Msg> {
 /// compare. Changes nothing in the old daemon.
 pub(super) fn verify(conn: &UnixStream) -> io::Result<Verified> {
     send_msg(conn.as_raw_fd(), msg::HELLO, &[PROTO], &[])?;
-    let old_build = String::from_utf8_lossy(&expect(conn, msg::HELLO_ACK)?.payload).into_owned();
+    expect(conn, msg::HELLO_ACK)?;
     send_msg(conn.as_raw_fd(), msg::SNAPSHOT_REQ, b"", &[])?;
     let m = expect(conn, msg::SNAPSHOT)?;
     let mut r = R(&m.payload);
@@ -765,8 +771,6 @@ pub(super) fn verify(conn: &UnixStream) -> io::Result<Verified> {
     let text = r.string()?;
     let mirror = mirror_of(rows, cols, dump);
     Ok(Verified {
-        old_build,
-        dump_bytes: dump.len(),
         dump_equal: mirror.dump_vt() == dump,
         text_equal: mirror.dump_text() == text,
     })
@@ -795,7 +799,7 @@ fn restore(st: State, fds: &[RawFd]) -> io::Result<Daemon<'static>> {
         socket_dir: PathBuf::from(&st.socket_dir),
         group: st.group.clone(),
     }));
-    let mut term = mirror_of(st.rows, st.cols, &st.dump);
+    let term = mirror_of(st.rows, st.cols, &st.dump);
     let kind = SessionKind::from_byte(st.kind);
     // SAFETY: each descriptor was received (or inherited) for this process
     // alone, and is wrapped exactly once.
@@ -811,7 +815,8 @@ fn restore(st: State, fds: &[RawFd]) -> io::Result<Daemon<'static>> {
             init.extend_from_slice(&h.caps);
             c.apply_init(&init, term.primary_scrollback_total());
             c.maybe_enable_frames();
-            if c.producer.is_some() {
+            if let Some(p) = c.producer.as_mut() {
+                p.resume_at(h.frame_num);
                 c.sb_floor = term.primary_scrollback_total();
             }
             c.open_history(&term);
@@ -1142,19 +1147,38 @@ mod tests {
         mirror: Terminal,
         exit: Option<i32>,
         eof: bool,
+        /// When each output chunk arrived.
+        arrivals: Vec<Instant>,
+        /// Frame clients: (frame number, was a keyframe), in arrival order.
+        frames: Vec<(u64, bool)>,
     }
 
     impl Viewer {
         fn attach(sock: &Path) -> Viewer {
+            Viewer::attach_with(sock, None)
+        }
+
+        /// `lossy`: a relay-style frame client (what a mux channel is).
+        fn attach_with(sock: &Path, lossy: Option<()>) -> Viewer {
             let stream = UnixStream::connect(sock).unwrap();
             stream.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
-            ipc::send(stream.as_raw_fd(), Tag::Init, &ipc::encode_resize(24, 80)).unwrap();
+            let mut init = ipc::encode_resize(24, 80).to_vec();
+            if lossy.is_some() {
+                let table = [caps::Cap {
+                    id: caps::CAP_LOSSY,
+                    payload: vec![],
+                }];
+                init.extend_from_slice(&caps::encode_table(&caps::own_table(&table)));
+            }
+            ipc::send(stream.as_raw_fd(), Tag::Init, &init).unwrap();
             Viewer {
+                frames: Vec::new(),
                 stream,
                 buf: FrameBuffer::new(),
                 mirror: Terminal::with_scrollback(24, 80, 1000),
                 exit: None,
                 eof: false,
+                arrivals: Vec::new(),
             }
         }
 
@@ -1177,8 +1201,15 @@ mod tests {
                 while let Ok(Some(f)) = self.buf.next() {
                     match f.tag {
                         Tag::Output => {
+                            self.arrivals.push(Instant::now());
                             self.mirror.process(&f.payload);
                             let _ = self.mirror.take_responses();
+                        }
+                        Tag::Frame => {
+                            if let Ok(sf) = crate::remote::sync::ServerFrame::decode(&f.payload) {
+                                let full = matches!(sf.body, crate::remote::sync::FrameBody::Full(_));
+                                self.frames.push((sf.frame_num, full));
+                            }
                         }
                         Tag::Exit => self.exit = ipc::decode_exit(&f.payload),
                         _ => {}
@@ -1269,6 +1300,7 @@ mod tests {
                 last_input_ms: 99,
                 pending_in: vec![9],
                 pending_out: vec![8, 8],
+                frame_num: 41,
             }],
         };
         let back = State::decode(&st.encode()).unwrap();
@@ -1423,5 +1455,185 @@ mod tests {
         // it was signalled, which the session socket's absence also shows.
         assert!(UnixStream::connect(s.socket()).is_err() || !alive(pid as i32));
         let _ = st.signal();
+    }
+
+    /// A relay-style frame client (what every mux channel is): the new daemon
+    /// must number its frames above what the client has applied, or the client
+    /// drops them as stale (the posh#162 wedge), and send a keyframe.
+    fn frame_client_survives(trigger: &str, tag: &str) {
+        let s = Session::start(tag, None);
+        let mut v = Viewer::attach_with(&s.socket(), Some(()));
+        v.type_("echo before-frames\r");
+        v.pump(Duration::from_millis(800));
+        let before = v.frames.last().copied().expect("no frames before the hand-over").0;
+        assert!(before > 0);
+        let mut h = spawn_role(trigger, &s.dir, &s.name, &[]);
+        wait_exit(&mut h, Duration::from_secs(15)).or_else(|| Some(Default::default()));
+        v.pump(Duration::from_millis(800));
+        let n = v.frames.len();
+        v.type_("echo after-frames\r");
+        v.pump(Duration::from_millis(800));
+        assert!(v.frames.len() > n, "no frames after the hand-over");
+        let after: Vec<_> = v.frames.iter().filter(|(num, _)| *num > before).collect();
+        assert!(!after.is_empty(), "frames restarted below {before}: {:?}", v.frames);
+        let mut prev = 0;
+        for (num, _) in &v.frames {
+            assert!(*num >= prev, "frame numbers went back: {:?}", v.frames);
+            prev = *num;
+        }
+        assert!(v.frames.iter().any(|(num, full)| *num > before && *full), "no keyframe after: {:?}", v.frames);
+    }
+
+    #[test]
+    fn b_a_relay_style_frame_client_keeps_its_numbering() {
+        frame_client_survives("successor_b", "fc-b");
+    }
+
+    #[test]
+    fn a_a_relay_style_frame_client_keeps_its_numbering() {
+        frame_client_survives("verify_a", "fc-a");
+    }
+
+    // ---- under load -------------------------------------------------------
+
+    const LOAD_LINES: u32 = 9000;
+
+    #[derive(Debug)]
+    struct LoadResult {
+        /// The longest wait between two output chunks at the viewer, ms.
+        max_gap_ms: u128,
+        lines_missing: usize,
+        lines_doubled: usize,
+        exit_ok: bool,
+    }
+
+    /// The daemon's own record of every line, asked after the run over a fresh
+    /// connection (`Tag::History`, the text form).
+    fn history_lines(sock: &Path) -> Vec<String> {
+        let stream = UnixStream::connect(sock).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        ipc::send(stream.as_raw_fd(), Tag::History, b"").unwrap();
+        let mut buf = FrameBuffer::new();
+        loop {
+            buf.read_from(stream.as_raw_fd()).unwrap();
+            if let Some(f) = buf.next().unwrap() {
+                if f.tag == Tag::History {
+                    return String::from_utf8_lossy(&f.payload).lines().map(|l| l.trim().to_string()).collect();
+                }
+            }
+        }
+    }
+
+    /// A shell printing numbered lines for ~2 s; `trigger` (a role) is started
+    /// when the viewer has seen line 500. `None` is the control run.
+    fn run_load(tag: &str, trigger: Option<&str>, flood: bool) -> LoadResult {
+        let mut s = Session::start(tag, None);
+        let mut v = Viewer::attach(&s.socket());
+        v.stream.set_read_timeout(Some(Duration::from_millis(5))).unwrap();
+        v.ask("ready");
+        // Throttled: ~2 s, a pause every 100 lines. Flood: no pause, 70
+        // bytes of padding a line, the hand-over requested at once.
+        let (pad, pause) = if flood {
+            ("x".repeat(70), "")
+        } else {
+            (String::new(), "[ $((i%100)) -eq 0 ] && sleep 0.02; ")
+        };
+        let script = format!(
+            "i=1; while [ $i -le {LOAD_LINES} ]; do echo L$i {pad}; {pause}i=$((i+1)); done; echo FIN$((1+1))\r"
+        );
+        v.type_(&script);
+        let mut child: Option<Child> = None;
+        let mut last = Instant::now();
+        let mut max_gap = Duration::ZERO;
+        let mut seen_arrivals = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let mut started = false;
+        while !v.text().contains("FIN2") && Instant::now() < deadline {
+            v.pump(Duration::from_millis(5));
+            if v.arrivals.len() > seen_arrivals {
+                let now = *v.arrivals.last().unwrap();
+                if started {
+                    max_gap = max_gap.max(now.duration_since(last));
+                }
+                last = now;
+                seen_arrivals = v.arrivals.len();
+            }
+            if !started && (flood || v.text().contains("L500")) {
+                started = true;
+                last = Instant::now();
+                if let Some(role) = trigger {
+                    child = Some(spawn_role(role, &s.dir, &s.name, &[]));
+                }
+            }
+        }
+        assert!(v.text().contains("FIN2"), "the load did not finish");
+        let mut lines = Vec::new();
+        for l in history_lines(&s.socket()) {
+            let tok = l.split_whitespace().next().unwrap_or("");
+            if let Some(n) = tok.strip_prefix('L').and_then(|r| r.parse::<u32>().ok()) {
+                lines.push(n);
+            }
+        }
+        let mut missing = 0;
+        let mut doubled = 0;
+        let mut want = 1u32;
+        for &n in &lines {
+            if n == want {
+                want += 1;
+            } else if n < want {
+                doubled += 1;
+            } else {
+                missing += (n - want) as usize;
+                want = n + 1;
+            }
+        }
+        missing += (LOAD_LINES + 1 - want) as usize;
+        v.type_("exit 3\r");
+        v.pump(Duration::from_secs(3));
+        let exit_ok = v.exit == Some(3);
+        if let Some(c) = child.as_mut() {
+            if trigger == Some("verify_a") {
+                let _ = wait_exit(c, Duration::from_secs(5));
+            }
+        }
+        if let Some(o) = s.old.as_mut() {
+            let _ = wait_exit(o, Duration::from_secs(10));
+        }
+        if let Some(mut c) = child {
+            let _ = wait_exit(&mut c, Duration::from_secs(5));
+        }
+        // The hand-over really happened (the old daemon logged it).
+        let log = std::fs::read_to_string(s.cfg.log_path(&s.name)).unwrap_or_default();
+        let happened = match trigger {
+            None => true,
+            Some("verify_a") => log.contains("handover: exec") && log.contains("daemon resumed"),
+            Some(_) => log.contains("handover: taken after") && log.contains("daemon resumed"),
+        };
+        assert!(happened, "no hand-over in the log:\n{log}");
+        LoadResult {
+            max_gap_ms: max_gap.as_millis(),
+            lines_missing: missing,
+            lines_doubled: doubled,
+            exit_ok,
+        }
+    }
+
+    #[test]
+    fn under_load_a_handover_loses_and_doubles_nothing() {
+        for flood in [false, true] {
+            let kind = if flood { "flood" } else { "paced" };
+            let control = run_load(&format!("lc{flood}"), None, flood);
+            let a = run_load(&format!("la{flood}"), Some("verify_a"), flood);
+            let b = run_load(&format!("lb{flood}"), Some("successor_b"), flood);
+            eprintln!("MEASURE {kind} control {control:?}");
+            eprintln!("MEASURE {kind} A       {a:?}");
+            eprintln!("MEASURE {kind} B       {b:?}");
+            for (n, r) in [("control", &control), ("A", &a), ("B", &b)] {
+                assert_eq!(r.lines_missing, 0, "{kind} {n}: lines lost: {r:?}");
+                assert_eq!(r.lines_doubled, 0, "{kind} {n}: lines doubled: {r:?}");
+                assert!(r.exit_ok, "{kind} {n}: exit status not reported: {r:?}");
+            }
+            assert!(a.max_gap_ms < 2000 && b.max_gap_ms < 2000, "{a:?} {b:?}");
+        }
     }
 }

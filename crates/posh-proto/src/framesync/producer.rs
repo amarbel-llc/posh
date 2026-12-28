@@ -352,6 +352,19 @@ impl FrameProducer {
         acked_sb_total
     }
 
+    /// posh#276: make a FRESH producer continue the numbering of the one it
+    /// replaces (a hand-over of the session daemon to a new build), so the
+    /// next frame is numbered above everything the client has applied (a
+    /// lower number is dropped as stale, the posh#162 wedge), and make that
+    /// frame a `Full`, since the client's base is not the blank one a fresh
+    /// producer holds.
+    pub fn resume_at(&mut self, num: u64) {
+        self.current.num = num;
+        self.acked_num = num;
+        self.last_visible_num = num;
+        self.drop_acked_base();
+    }
+
     /// Drop the acked baseline so the next `encode_visible` is a forced `Full`
     /// keyframe — the RESYNC unwedge (the caller also forces a frame out).
     pub fn drop_acked_base(&mut self) {
