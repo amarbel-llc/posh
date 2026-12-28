@@ -97,7 +97,14 @@ non-interactive PATH.
 	_<base>/agent/mux-<ID>.status.sock_, answers each connection with
 	one status line (identity, peer, heard age, channel counts,
 	_agent/sock_ ownership) and closes; the host's *posh list* reads
-	it as the remote-endpoints section.
+	it as the remote-endpoints section. The client's heartbeat also
+	says whether it serves agent requests now and, if not, why (no
+	posh session to this host open on the client, or no agent
+	forwarded); the peer logs each change (_client agent service
+	off: ..._), adds _client_agent=_ and _last_served=_ to its status
+	line, and keeps both, with how it ended, in
+	_<base>/agent/mux-<ID>.state_, which stays after it exits.
+	*posh agent status* reads all of it and names the cause in one line.
 
 	The same peer serves local TCP port forwarding (*posh -L*, FDR 0023):
 	each forwarded connection arrives as an RFC 0017 *forward* channel

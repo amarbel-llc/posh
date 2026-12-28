@@ -411,6 +411,15 @@ impl AgentEndpoint {
         &self.own_sock
     }
 
+    /// posh#273: `agent/<stem>.state`, the record `posh agent status` reads
+    /// after this endpoint has gone — mux-named endpoints only (their name
+    /// comes back; a srv name never does, so a record would only pile up).
+    pub fn state_record_path(&self) -> Option<PathBuf> {
+        self.own_pidfile
+            .as_ref()
+            .map(|_| crate::remote::agent_status::record_path(&self.dir, &self.stem))
+    }
+
     /// Atomically points `agent/sock` at our own `<stem>.sock`.
     fn claim_symlink(&self) -> Result<()> {
         self.point_symlink_at(&format!("{}.sock", self.stem))?;

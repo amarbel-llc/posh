@@ -873,7 +873,7 @@ struct MuxStatusCtx<'a> {
 /// agent forwarding even possible here".
 fn status_line(ctx: &MuxStatusCtx, state: &MuxState) -> String {
     format!(
-        "mux {key}: self={slf} state={cs} peer={peer} remote={remote} heard={heard}ms channels={ch} session_channels={sess} agent={agent} refs={refs} linger={linger} cwnd={cwnd} cuts={cuts} streak_hwm={hwm} holds={holds} forwards={fwd} fwd_channels={fwd_ch} fwd_tx={fwd_tx} fwd_rx={fwd_rx} fwd_retx={fwd_retx}",
+        "mux {key}: self={slf} state={cs} peer={peer} remote={remote} heard={heard}ms channels={ch} session_channels={sess} agent={agent} agent_service={svc} refs={refs} linger={linger} cwnd={cwnd} cuts={cuts} streak_hwm={hwm} holds={holds} forwards={fwd} fwd_channels={fwd_ch} fwd_tx={fwd_tx} fwd_rx={fwd_rx} fwd_retx={fwd_retx}",
         holds = state.holds(),
         fwd = ctx.forwards,
         fwd_ch = ctx.forward_stats.channels,
@@ -895,6 +895,7 @@ fn status_line(ctx: &MuxStatusCtx, state: &MuxState) -> String {
         agent = ctx
             .agent_source
             .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
+        svc = agent_service(state, ctx.agent_source.is_some()).token(),
         refs = state.refs(),
         linger = if state.lingering() { "armed" } else { "off" },
         cwnd = ctx.congestion.0,
@@ -1059,6 +1060,39 @@ fn log_ref_change(action: &str, pid: Option<u32>, state: &MuxState) {
             if state.lingering() { "armed" } else { "off" }
         ),
     );
+}
+
+/// What this endpoint does with the host's agent requests right now (the
+/// FDR 0014 M1 gate as one value): served only while a session ref is held
+/// AND there is an agent to forward.
+fn agent_service(state: &MuxState, forwards_agent: bool) -> caps::AgentService {
+    if !forwards_agent {
+        caps::AgentService::NoAgent
+    } else if state.serviceable() {
+        caps::AgentService::Serving
+    } else {
+        caps::AgentService::NoSession
+    }
+}
+
+/// posh#273: the one log line per agent-service change, with the reason in
+/// words — the line whose absence made "why did the host lose my agent"
+/// unanswerable from this log.
+fn agent_service_change_line(service: caps::AgentService, state: &MuxState) -> String {
+    match service {
+        caps::AgentService::Serving => format!(
+            "agent service on: a posh session to this host is open (refs={})",
+            state.refs()
+        ),
+        caps::AgentService::NoSession => format!(
+            "agent service off: no posh session to this host is open (refs=0, holds={}); \
+             the host's agent requests are refused from now on",
+            state.holds()
+        ),
+        caps::AgentService::NoAgent => {
+            "agent service off: this endpoint forwards no agent".to_string()
+        }
+    }
 }
 
 /// Releases a departing conn's session ref (the auto-unref half of
@@ -1533,26 +1567,27 @@ pub fn run_daemon(key: &str, req: EndpointRequest) -> Result<MuxSpawn> {
 /// fresh. Zero rows/cols and an empty input stream: there is no session.
 /// While no remote ident is held, the caps carry the RFC 0013 §3 identity
 /// request (the remote answers with one Empty frame; the request stops the
-/// moment the answer lands, so a steady-state heartbeat is caps-empty).
-fn heartbeat_message(request_ident: bool) -> Vec<u8> {
+/// moment the answer lands). Every heartbeat also carries the client's agent
+/// service state (RFC 0011 §5.1, posh#273), so the host can say why its
+/// agent requests fail.
+fn heartbeat_message(request_ident: bool, service: caps::AgentService) -> Vec<u8> {
+    let mut entries = Vec::new();
+    if request_ident {
+        // RFC 0017 §7: the forwarding question rides wherever the ident
+        // request does, so the one answering frame settles both.
+        entries.push(caps::Cap {
+            id: caps::CAP_SERVER_IDENT,
+            payload: vec![],
+        });
+        entries.push(caps::Cap {
+            id: caps::CAP_TCP_FORWARD,
+            payload: vec![],
+        });
+    }
+    entries.push(service.cap());
     sync::ClientMessage {
         flags: 0,
-        caps: if request_ident {
-            // RFC 0017 §7: the forwarding question rides wherever the ident
-            // request does, so the one answering frame settles both.
-            vec![
-                caps::Cap {
-                    id: caps::CAP_SERVER_IDENT,
-                    payload: vec![],
-                },
-                caps::Cap {
-                    id: caps::CAP_TCP_FORWARD,
-                    payload: vec![],
-                },
-            ]
-        } else {
-            Vec::new()
-        },
+        caps: entries,
         acked_frame: 0,
         rows: 0,
         cols: 0,
@@ -1637,6 +1672,8 @@ fn mux_loop(
     // heartbeat would wait until the clock crossed 3 s — the same trap
     // relay.rs's `wait_for_handshake` documents.)
     let mut last_send: Option<u64> = None;
+    // posh#273: the agent service state last logged and sent (None = never).
+    let mut last_service: Option<caps::AgentService> = None;
     let mut last_heard: u64 = now_ms();
     // posh#161 observability: wire recv errors, edge-logged once per episode.
     // On a connected UDP socket an exited remote endpoint surfaces here as
@@ -2553,12 +2590,23 @@ fn mux_loop(
             }
             p.sends < SESSION_CLOSE_RETRANSMITS
         });
-        let session_due = last_send.is_none_or(|t| now.saturating_sub(t) >= HEARTBEAT_INTERVAL);
+        // posh#273: an agent-service change is logged here, once, whatever
+        // path moved the refcount, and sent to the host at once (a heartbeat
+        // now) so its status and log say why its requests fail.
+        let service = agent_service(&state, proxy.is_some());
+        let service_changed = last_service != Some(service);
+        if service_changed {
+            util::log_write("info", &agent_service_change_line(service, &state));
+            last_service = Some(service);
+        }
+        let session_due = service_changed
+            || last_send.is_none_or(|t| now.saturating_sub(t) >= HEARTBEAT_INTERVAL);
         // The RFC 0013 ident request doubles as the posh#162 liveness probe:
         // it rides until the ident is held AND whenever the wire is in doubt
         // (a held ident does not prove the wire is still alive).
         let probing = liveness.probe_due(now, last_heard);
-        let session = session_due.then(|| heartbeat_message(remote_ident.is_none() || probing));
+        let session =
+            session_due.then(|| heartbeat_message(remote_ident.is_none() || probing, service));
         if session.is_some() {
             last_send = Some(now);
         }
@@ -4145,6 +4193,157 @@ mod tests {
         // Silence from the departed daemon ends the remote too (Drop
         // semantics on the remote side follow from connection timeout).
         remote.join().expect("the agent-only remote exits on peer silence");
+        let _ = agent_thread.join();
+        std::fs::remove_dir_all(&local_base).ok();
+        std::fs::remove_dir_all(&remote_base).ok();
+    }
+
+    /// posh#273 end to end: attach (ref), use the agent, detach (unref), use
+    /// it during the linger, then again after both ends have exited — the
+    /// operator's case. At each step `posh agent status`'s observation of
+    /// the REMOTE agent dir must name the cause: working; no session open
+    /// on the client (endpoint up); no session open on the client (endpoint
+    /// exited, from its state record). Real `mux_loop` and real
+    /// `agent_only_loop` over loopback UDP; the consumer is the command's own
+    /// list-identities probe.
+    #[test]
+    fn agent_status_names_no_session_through_detach_linger_and_exit() {
+        use crate::remote::agent_status::{observe, verdict, EndpointEnd, Probe, Verdict};
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let local_base = temp_base();
+        let remote_base = temp_base();
+        let agent_sock = local_base.join("fake-agent.sock");
+
+        // Fake local ssh-agent answering every list-identities with zero
+        // keys, until stopped.
+        let agent_listener = UnixListener::bind(&agent_sock).unwrap();
+        agent_listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let agent_thread = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match agent_listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_nonblocking(false).unwrap();
+                            let mut req = [0u8; 5];
+                            if s.read_exact(&mut req).is_ok() && req[4] == 11 {
+                                let _ = s.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]);
+                            }
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+
+        let key = crate::remote::crypto::Key::random();
+        let (server_conn, port) =
+            Connection::server((63840, 63849), &key, Family::Inet).unwrap();
+        let endpoint =
+            crate::remote::agent::AgentEndpoint::new_mux(&remote_base, "laptop").unwrap();
+        // A 4 s peer timeout: the remote exits 4 s after the daemon's last
+        // heartbeat, as production does after 60 s. Longer than the 3 s
+        // heartbeat interval by a margin, so an idle attached daemon is
+        // never mistaken for a silent one (a 3 s timeout ties the cadence).
+        let remote = std::thread::spawn(move || {
+            crate::remote::server::agent_only_loop(server_conn, endpoint, 4_000)
+        });
+
+        let sock_path = local_base.join("dest.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        let conn = Connection::client(addr, &key).unwrap();
+        let daemon = {
+            let agent_sock = agent_sock.clone();
+            std::thread::spawn(move || {
+                mux_loop(
+                    listener,
+                    conn,
+                    Some(&agent_sock),
+                    2_000, // linger
+                    "test-dest",
+                    &mut || panic!("this test never reconnects"),
+                    WireLiveness::default(),
+                )
+            })
+        };
+
+        // What a real consumer says at each step, when ssh-add is on PATH
+        // (printed for the record, not asserted: its wording is OpenSSH's).
+        let ssh_add_says = |step: &str| {
+            let out = std::process::Command::new("ssh-add")
+                .arg("-l")
+                .env("SSH_AUTH_SOCK", remote_base.join("agent").join("sock"))
+                .output();
+            if let Ok(out) = out {
+                eprintln!(
+                    "[posh#273] ssh-add -l {step}: exit {:?}: {}{}",
+                    out.status.code(),
+                    String::from_utf8_lossy(&out.stdout).trim(),
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+        };
+
+        let wait_for = |what: &str, want: &dyn Fn(&Verdict) -> bool| {
+            let deadline = util::now_ms() + 10_000;
+            loop {
+                let obs = observe(&remote_base, None);
+                let v = verdict(&obs);
+                if want(&v) {
+                    return obs;
+                }
+                assert!(util::now_ms() < deadline, "{what}: last verdict {v:?} from {obs:?}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+
+        // Attach: hello + a session ref.
+        let mut ipc = UnixStream::connect(&sock_path).unwrap();
+        ipc.set_read_timeout(Some(std::time::Duration::from_secs(8)))
+            .unwrap();
+        let hello = MuxHello {
+            pid: std::process::id(),
+            stamp: MUX_PROTO_STAMP.to_string(),
+        };
+        ipc.write_all(&encode_mux_frame(MuxTag::Hello, &hello.encode()))
+            .unwrap();
+        let _ = read_client_frame(&mut ipc); // HelloAck
+        ipc.write_all(&encode_mux_frame(MuxTag::SessionRef, b""))
+            .unwrap();
+        assert_eq!(read_client_frame(&mut ipc).tag, MuxTag::RefAck);
+
+        // Use: the agent works, and the host says so.
+        let working = wait_for("attached", &|v| matches!(v, Verdict::Working { .. }));
+        assert_eq!(working.probe, Probe::Keys(0));
+        ssh_add_says("while attached");
+
+        // Detach: the ref drops, service is off at once; the endpoint lingers
+        // and the host names the cause while it is still up.
+        drop(ipc);
+        let lingering = wait_for("in the linger", &|v| *v == Verdict::NoSession { ended: false });
+        assert_eq!(lingering.probe, Probe::Refused, "a consumer is refused (FAIL, then close)");
+        eprintln!("[posh#273] in the linger: {}", crate::remote::agent_status::render(&lingering, &verdict(&lingering)));
+        ssh_add_says("in the linger");
+
+        // Past the linger: the daemon exits; the remote exits on silence and
+        // leaves agent/sock pointing at a socket nobody listens on.
+        daemon.join().expect("the daemon exits after the linger");
+        remote.join().expect("the remote exits on peer silence");
+        let gone = wait_for("after both exited", &|v| *v == Verdict::NoSession { ended: true });
+        assert_eq!(gone.probe, Probe::NoListener, "a consumer gets connection refused");
+        let rec = gone.record.as_ref().expect("the state record outlives the endpoint");
+        assert_eq!(rec.end, EndpointEnd::PeerSilent);
+        assert!(rec.last_served.is_some(), "the record keeps when it last served");
+        eprintln!("[posh#273] after exit: {}", crate::remote::agent_status::render(&gone, &verdict(&gone)));
+        ssh_add_says("after exit");
+
+        stop.store(true, Ordering::Relaxed);
         let _ = agent_thread.join();
         std::fs::remove_dir_all(&local_base).ok();
         std::fs::remove_dir_all(&remote_base).ok();

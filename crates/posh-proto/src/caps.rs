@@ -211,6 +211,73 @@ pub const SCROLLBACK2_EXTENT_VERSION: u8 = 1;
 pub const CAP_TCP_FORWARD: u8 = 25;
 /// The [`CAP_TCP_FORWARD`] payload version this build writes and accepts.
 pub const TCP_FORWARD_VERSION: u8 = 1;
+/// Agent service state (RFC 0011 §5.1, posh#273). Client entry only: one
+/// byte, an [`AgentService`], on every mux-daemon heartbeat — whether the
+/// client is serving `agent` channels right now, and if not, why. The
+/// remote endpoint reports it on its status socket and logs its changes, so
+/// a failure on the host names its cause. Display/diagnostic only: the
+/// client still answers every refused OPEN with FAIL. A server never sends
+/// it; an older server ignores it. (26 is held by RFC 0018, proposed.)
+pub const CAP_AGENT_SERVICE: u8 = 27;
+
+/// The [`CAP_AGENT_SERVICE`] payload: why the client is or is not serving
+/// the agent to this host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentService {
+    /// A posh session to this host is open on the client, and the client
+    /// forwards an agent: requests are served.
+    Serving,
+    /// No posh session to this host is open on the client (FDR 0014: the
+    /// agent is served only while one is), so every request is refused.
+    NoSession,
+    /// The client's endpoint forwards no agent at all (forwarding off, or no
+    /// agent socket on the client).
+    NoAgent,
+}
+
+impl AgentService {
+    pub fn to_byte(self) -> u8 {
+        match self {
+            AgentService::Serving => 1,
+            AgentService::NoSession => 2,
+            AgentService::NoAgent => 3,
+        }
+    }
+
+    /// `None` for an unknown byte (a newer client): the reader says only
+    /// what it knows.
+    pub fn from_byte(b: u8) -> Option<AgentService> {
+        match b {
+            1 => Some(AgentService::Serving),
+            2 => Some(AgentService::NoSession),
+            3 => Some(AgentService::NoAgent),
+            _ => None,
+        }
+    }
+
+    /// The token status lines and the state record use.
+    pub fn token(self) -> &'static str {
+        match self {
+            AgentService::Serving => "on",
+            AgentService::NoSession => "off-no-session",
+            AgentService::NoAgent => "off-no-agent",
+        }
+    }
+
+    pub fn from_token(s: &str) -> Option<AgentService> {
+        [AgentService::Serving, AgentService::NoSession, AgentService::NoAgent]
+            .into_iter()
+            .find(|a| a.token() == s)
+    }
+
+    /// The cap entry a heartbeat carries.
+    pub fn cap(self) -> Cap {
+        Cap {
+            id: CAP_AGENT_SERVICE,
+            payload: vec![self.to_byte()],
+        }
+    }
+}
 /// PROTOTYPE (opt-in via `POSH_APP_MODAL`, not in the RFC 0001 registry): the
 /// viewport can render an app-presented modal (`Tag::Modal`,
 /// `session/modal.rs`). Client entry, empty payload, Init-persistent on the
@@ -1063,6 +1130,18 @@ pub fn decode_metrics(payload: &[u8]) -> Option<[f64; METRICS_FIELDS]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn agent_service_round_trips_byte_and_token_and_rejects_unknown() {
+        for s in [AgentService::Serving, AgentService::NoSession, AgentService::NoAgent] {
+            assert_eq!(AgentService::from_byte(s.to_byte()), Some(s));
+            assert_eq!(AgentService::from_token(s.token()), Some(s));
+            assert_eq!(s.cap().id, CAP_AGENT_SERVICE);
+        }
+        assert_eq!(AgentService::from_byte(0), None);
+        assert_eq!(AgentService::from_byte(9), None, "a newer client's byte is unknown, not guessed");
+        assert_eq!(AgentService::from_token("maybe"), None);
+    }
 
     #[test]
     fn scrollback2_extent_merge_takes_each_fields_maximum() {

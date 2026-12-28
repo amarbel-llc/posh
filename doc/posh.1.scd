@@ -494,7 +494,28 @@ Local persistence over Unix sockets.
 	suspend/resume without a new session. A resume from suspend is
 	detected directly (wall clock racing the monotonic clock) and
 	skips straight to reconnecting when the gap exceeds the
-	remote's 60 s peer timeout.
+	remote's 60 s peer timeout. The log also has one line each time
+	agent service turns on or off, with the reason
+	(_agent service off: no posh session to this host is open_), and
+	*--raw* shows it as _agent_service=on_, _off-no-session_ or
+	_off-no-agent_. The same state rides every heartbeat, so the host
+	knows why it is refused (see *agent status*).
+
+*agent* *status* (alias: *agent st*)
+	Run on a host a client forwards its agent to. Prints one line —
+	_posh agent: ok: ..._ or _posh agent: FAIL: ..._ — naming why the
+	forwarded agent does or does not work here now, and when a request
+	was last served: it works; no posh session to this host is open on
+	the client (the agent is served only while one is, and a minute
+	after the last one closes the endpoint exits and _agent/sock_ is
+	refused — this is by design); the client forwards no agent; another
+	endpoint holds _agent/sock_ and cannot serve while one could; the
+	link to the client was lost while it was serving; there is no posh
+	agent endpoint at all; or posh's agent works but _$SSH_AUTH_SOCK_
+	names something that fails. The cause is still named after the
+	endpoint has exited: each endpoint keeps a small state record
+	(_agent/<stem>.state_) beside its socket. Exit status 0 when it
+	works, 1 otherwise.
 
 # REMOTE COMMANDS
 

@@ -401,6 +401,54 @@ sibling. Three always-on lines in `agent/mux-<client-id>.log` — keyed by
 Diagnostic only — these report the condition, they do not repair it. The
 self-heal is pending a live capture of the third line in the wild.
 
+### Saying why the agent is off (2026-12-28, posh#273)
+
+The 2026-08-04 decision makes the agent disappear from a host a minute after
+the last window to it closes: agent service goes off the instant the last
+session ref drops, the client endpoint lingers `POSH_MUX_PERSIST` (60 s) and
+exits, and the host's peer exits after its own 60 s of silence, leaving
+`agent/sock` pointing at a socket nobody listens on (deliberately — the next
+connect rebinds the same name). Work that goes on on the host after the
+operator has left it then fails with "connection refused", or with whatever
+the host's front agent makes of that. posh#273's live capture was exactly
+this; nothing in either log said that service had gone off, or why, so the
+failure read as erratic. Nothing in the behaviour changed; it now says so:
+
+- **Client log:** one line per change, whatever moved the refcount —
+  `agent service on: a posh session to this host is open (refs=N)`,
+  `agent service off: no posh session to this host is open (refs=0, …)`, or
+  `agent service off: this endpoint forwards no agent`. `mux ls --raw` shows
+  the same as `agent_service=on|off-no-session|off-no-agent`.
+- **The host learns the reason.** Every mux-daemon heartbeat carries the
+  state (`AGENT_SERVICE`, RFC 0011 §5.1), sent at once on a change. The host
+  logs `client agent service on|off: …` on each change, reports it on its
+  status socket (`client_agent=`, `last_served=`), and keeps it, with the
+  time a request was last served and how the endpoint ended, in
+  `agent/<stem>.state` — which outlives the endpoint, so the cause is still
+  known after it has exited.
+- **`posh agent status`**, run on the host, prints one line: the forwarded
+  agent works; or no posh session to this host is open on the client
+  (endpoint up, or exited); or the client forwards no agent; or another
+  endpoint holds `agent/sock` and cannot serve while one could (posh#196);
+  or the link was lost while the client was serving; or there is no endpoint
+  at all; or posh's agent works but `SSH_AUTH_SOCK` points at something that
+  does not — with the time a request was last served. Exit status 1 unless it
+  works.
+  `remote::mux::tests::agent_status_names_no_session_through_detach_linger_and_exit`
+  drives attach, use, detach, use in the linger (the request is refused), and
+  use after both ends exited (connection refused), checking the verdict at
+  each step.
+
+**Decision (2026-12-28, the operator, on posh#273): a named, visible, timed
+keep.** Asked whether unattended work on a host should keep the card after
+the last window closes, the operator chose: an explicit
+`posh agent keep HOST [DURATION]` that holds agent service for that host
+with no window open, is shown in `mux ls`, and ends by itself (8 h unless
+given) or at once with `off`. This is the "serviceable standing connection"
+the 2026-08-04 decision says must first be specified here; its flag surface
+and consent semantics are specified in the slice that builds it. Until then
+the 2026-08-04 behaviour stands.
+
 ## Limitations
 
 - **The shipped interim fix (option 1) does not satisfy this record.** It does

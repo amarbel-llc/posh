@@ -407,6 +407,7 @@ fn run_once() -> Result<()> {
         "server" => cmd_server(args),
         "client" => cmd_client(args),
         "mux" => cmd_mux(args),
+        "agent" => cmd_agent(args),
         // FDR 0011/0015: the explicit ephemeral-shell wrapper is retired with
         // the bare-host form; cmd_ssh survives internally behind the explicit
         // `start --ephemeral` opt-out.
@@ -2218,6 +2219,22 @@ fn cmd_mux(args: &[String]) -> Result<()> {
     }
 }
 
+/// `posh agent <verb>` — the forwarded agent as THIS host sees it (posh#273).
+/// `status` prints one line: whether the agent works now and, if not, why,
+/// with the time it last served a request. Exit status 1 when it does not
+/// work, so a script can gate on it.
+fn cmd_agent(args: &[String]) -> Result<()> {
+    match args.first().map(String::as_str) {
+        Some("status" | "st") => {
+            if !remote::agent_status::cmd_status()? {
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+        _ => Err(Error::from("usage: posh agent status")),
+    }
+}
+
 /// Whether a mux-session attach error means the channel was never
 /// established — closed by the remote before any frame, or timed out waiting
 /// for the first one (the daemon mid-reconnect) — so the per-invocation
@@ -2420,6 +2437,15 @@ SESSION COMMANDS (local persistence)
         still serving). --raw prints each daemon's verbatim status
         one-liner instead (every field, including congestion) — the
         $POSH_MUX_SESSIONS soak health check and grep target.
+
+    agent status                               (alias: agent st)
+        Run on a host a client forwards its agent to: one line saying
+        whether the forwarded agent works here now and, if not, why —
+        no posh session to this host open on the client (the agent is
+        served only while one is), the link to the client lost, another
+        endpoint holding agent/sock, no endpoint at all, or SSH_AUTH_SOCK
+        pointing at something that fails while posh's agent works — with
+        the time a request was last served. Exit status 1 unless it works.
 
 REMOTE COMMANDS (roaming over encrypted UDP)
     server [new] [-p PORT[:PORT2]] [-4|-6] [-- command...]
@@ -3349,6 +3375,7 @@ mod tests {
             "client",
             "--ephemeral",
             "mux ls",
+            "agent status",
         ] {
             assert!(HELP.contains(needle), "help missing {needle}");
         }

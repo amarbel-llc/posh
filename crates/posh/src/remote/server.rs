@@ -274,6 +274,41 @@ fn connect_named_daemon(target: &str) -> Result<std::os::unix::net::UnixStream> 
     Ok(stream)
 }
 
+/// Decodes a mux daemon's heartbeat (`ClientMessage` on the reserved
+/// session channel) and records the client's agent service state it carries
+/// (RFC 0011 §5.1, posh#273): a change is logged once, with the reason in
+/// words, and kept in the endpoint's state record. `None` when the bytes are
+/// not a `ClientMessage`.
+fn heartbeat_noting_agent_service(
+    message: &[u8],
+    keeper: &mut crate::remote::agent_status::RecordKeeper,
+) -> Option<sync::ClientMessage> {
+    let m = sync::ClientMessage::decode(message).ok()?;
+    let said = caps::find(&m.caps, caps::CAP_AGENT_SERVICE)
+        .and_then(|c| c.payload.first().copied())
+        .and_then(caps::AgentService::from_byte);
+    if let Some(service) = said.filter(|s| keeper.client() != Some(*s)) {
+        util::log_write("info", &client_agent_service_line(service));
+        keeper.set_client(service);
+    }
+    Some(m)
+}
+
+/// The host-side log line for a change of the client's agent service.
+fn client_agent_service_line(service: caps::AgentService) -> String {
+    match service {
+        caps::AgentService::Serving => {
+            "client agent service on: a posh session to this host is open on the client".to_string()
+        }
+        caps::AgentService::NoSession => "client agent service off: no posh session to this host \
+             is open on the client; agent requests here are refused until one is"
+            .to_string(),
+        caps::AgentService::NoAgent => {
+            "client agent service off: the client's endpoint forwards no agent".to_string()
+        }
+    }
+}
+
 /// RFC 0011 §3.4: the remote channel table's bound on concurrent session
 /// channels — refuse (a wire CLOSE), never allocate past it. Mirrored by
 /// the local mux daemon so the common refusal happens on the unix hop.
@@ -456,6 +491,12 @@ pub(crate) fn mux_peer_loop_with(
     // daemon heartbeat requests it (once per sighting — the daemon stops
     // requesting the moment it holds the ident).
     let ident_cap = server_ident_cap();
+    // posh#273: what the client says about its agent service, the last
+    // served request, and how this endpoint ended, kept in
+    // `agent/<stem>.state` so `posh agent status` can name a cause even
+    // after this process is gone.
+    let mut keeper =
+        crate::remote::agent_status::RecordKeeper::new(endpoint.state_record_path());
 
     loop {
         if util::take_flag(&util::SIGTERM_RECEIVED) {
@@ -464,6 +505,7 @@ pub(crate) fn mux_peer_loop_with(
                 "info",
                 &format!("{} received, winding down", util::signal_name(signo)),
             );
+            keeper.end(crate::remote::agent_status::EndpointEnd::Signal);
             break; // SIGTERM/SIGHUP/SIGINT: wind down, Drop cleans up
         }
         let now = now_ms();
@@ -495,6 +537,7 @@ pub(crate) fn mux_peer_loop_with(
                 "info",
                 &format!("peer silent {heard_age}ms >= {peer_timeout}ms: exiting, releasing the agent endpoint"),
             );
+            keeper.end(crate::remote::agent_status::EndpointEnd::PeerSilent);
             break;
         }
         // The endpoint's #152 maintenance + tick edges, gated exactly as
@@ -520,6 +563,7 @@ pub(crate) fn mux_peer_loop_with(
             }
         }
         agent_mux.queue_records(&endpoint.tick(agent_peer_active, now));
+        keeper.set_peer_active(agent_peer_active);
 
         // Wake in time for the mux's fresh sends and RTO retransmissions
         // (RFC 0011 §5), each bridge's held-frame retransmit and idle
@@ -608,7 +652,7 @@ pub(crate) fn mux_peer_loop_with(
                         Ok((stream, _)) => {
                             let d = endpoint.diag(0, 0);
                             let line = format!(
-                                "posh {} pid={} peer={} heard={}ms agent_channels={} opened_total={} owns_agent_sock={} session_channels={} {}\n",
+                                "posh {} pid={} peer={} heard={}ms agent_channels={} opened_total={} owns_agent_sock={} session_channels={} client_agent={} last_served={} {}\n",
                                 env!("POSH_BUILD"),
                                 std::process::id(),
                                 conn.remote()
@@ -618,6 +662,10 @@ pub(crate) fn mux_peer_loop_with(
                                 d.next_channel_id.saturating_sub(1),
                                 d.symlink_ok,
                                 channels.len(),
+                                keeper.client().map_or("unknown", caps::AgentService::token),
+                                keeper
+                                    .last_served()
+                                    .map_or_else(|| "never".to_string(), |t| t.to_string()),
                                 forward_status(forward_enabled, &fwd_mux),
                             );
                             let _ = util::write_all_retry(
@@ -659,6 +707,9 @@ pub(crate) fn mux_peer_loop_with(
                         last_heard = now_ms();
                         if chan.kind() == channel::KIND_AGENT {
                             let recs = agent_mux.on_instruction(chan, message);
+                            if recs.iter().any(|r| r.kind == sync::RecordKind::Data) {
+                                keeper.served(); // an answer came back from the client's agent
+                            }
                             endpoint.apply_records(&recs);
                         } else if chan.kind() == channel::KIND_FORWARD {
                             // RFC 0017: one TCP connection per channel. An
@@ -691,8 +742,7 @@ pub(crate) fn mux_peer_loop_with(
                                 &mut fragmenter,
                                 connect_daemon,
                             );
-                        } else if let Some(m) = sync::ClientMessage::decode(message)
-                            .ok()
+                        } else if let Some(m) = heartbeat_noting_agent_service(message, &mut keeper)
                             .filter(|m| caps::find(&m.caps, caps::CAP_SERVER_IDENT).is_some())
                         {
                             // RFC 0013 §3: a daemon heartbeat requesting our

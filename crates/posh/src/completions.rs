@@ -77,7 +77,7 @@ _posh_completions() {
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]}"
 
-  local commands="attach start run detach detach-all groups tailnet list completions kill history server client mux version help"
+  local commands="attach start run detach detach-all groups tailnet list completions kill history server client mux agent version help"
 
   # Handle -g/--group flag
   if [[ "$prev" == "-g" || "$prev" == "--group" ]]; then
@@ -173,6 +173,9 @@ _posh_completions() {
     mux)
       COMPREPLY=($(compgen -W "ls" -- "$cur"))
       ;;
+    agent)
+      COMPREPLY=($(compgen -W "status" -- "$cur"))
+      ;;
     *)
       ;;
   esac
@@ -220,6 +223,7 @@ const ZSH_COMPLETIONS: &str = r#"_posh() {
         'kill:Kill a session'
         'history:Output session scrollback'
         'mux:Per-destination mux endpoint status'
+        'agent:Whether the forwarded agent works on this host, and why not'
         'server:Start a roaming remote server'
         'client:Connect to a posh server over UDP'
         'version:Show version'
@@ -252,6 +256,9 @@ const ZSH_COMPLETIONS: &str = r#"_posh() {
           ;;
         mux)
           _values 'mux verb' 'ls'
+          ;;
+        agent)
+          _values 'agent verb' 'status'
           ;;
         start|s)
           # Strict create: hosts (typed on toward `host:session`) and the
@@ -469,7 +476,7 @@ end
 
 complete -c posh -f
 
-set -l subcommands attach start run detach detach-all groups tailnet list completions kill history server client mux version help
+set -l subcommands attach start run detach detach-all groups tailnet list completions kill history server client mux agent version help
 set -l no_subcmd "not __fish_seen_subcommand_from $subcommands"
 
 complete -c posh -n $no_subcmd -s g -l group -d 'Session group' -r -a '(posh groups 2>/dev/null)'
@@ -486,6 +493,7 @@ complete -c posh -n $no_subcmd -a completions -d 'Shell completion scripts'
 complete -c posh -n $no_subcmd -a kill -d 'Kill a session'
 complete -c posh -n $no_subcmd -a history -d 'Output session scrollback'
 complete -c posh -n $no_subcmd -a mux -d 'Per-destination mux endpoint status'
+complete -c posh -n $no_subcmd -a agent -d 'Whether the forwarded agent works on this host, and why not'
 complete -c posh -n $no_subcmd -a server -d 'Start a roaming remote server'
 complete -c posh -n $no_subcmd -a client -d 'Connect to a posh server over UDP'
 complete -c posh -n $no_subcmd -a version -d 'Show version'
@@ -521,6 +529,7 @@ complete -c posh -n "__fish_seen_subcommand_from completions" -a 'bash zsh fish'
 complete -c posh -n "__fish_seen_subcommand_from server" -a 'new relay agent' -d 'Server verb'
 
 complete -c posh -n "__fish_seen_subcommand_from mux" -a ls -d 'Mux endpoint table (--raw: status lines)'
+complete -c posh -n "__posh_subcommand_is agent" -a status -d 'One line: does the forwarded agent work here, and if not, why'
 complete -c posh -n "__fish_seen_subcommand_from list" -l short -d 'Short output'
 complete -c posh -n "__fish_seen_subcommand_from list" -l json -s j -d 'JSON output'
 complete -c posh -n "__fish_seen_subcommand_from list" -l watch -s w -d 'Live-refresh the session table'
@@ -718,6 +727,7 @@ mod tests {
         "kill",
         "history",
         "mux",
+        "agent",
         "server",
         "client",
         "version",

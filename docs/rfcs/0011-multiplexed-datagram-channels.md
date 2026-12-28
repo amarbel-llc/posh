@@ -309,6 +309,36 @@ depends on any *particular* session's lifetime — it survives a session
 detaching and reattaching — but not on no session at all (the serviceability
 bound above).
 
+#### 5.1 Agent service state (2026-12-28, posh#273)
+
+A FAIL says only that a request was refused; the host whose consumer was
+refused cannot tell "no session is open on the client" from a fault. So a
+client that enforces the serviceability bound SHOULD say, on its connection
+heartbeat (the `ClientMessage` on the reserved session channel, ordinal 1),
+which state it is in, as the capability entry `AGENT_SERVICE` (id 27, RFC 0001
+§4.2), one byte:
+
+| byte | state | meaning |
+|---|---|---|
+| 1 | `on` | a session is associated and an agent is forwarded: OPENs are serviced |
+| 2 | `off-no-session` | no session is associated (the serviceability bound): every OPEN is answered FAIL |
+| 3 | `off-no-agent` | the endpoint forwards no agent at all: every OPEN is answered FAIL |
+
+- A client that sends it MUST send it on every heartbeat, and SHOULD send a
+  heartbeat at once when the state changes, so the host's view lags by at
+  most one round trip.
+- A receiver MUST treat an unknown byte as "not said" rather than guess, and
+  MUST NOT change what it does with agent channels because of this entry:
+  it is diagnostic only. The client's FAIL remains the enforcement.
+- A server never sends it. A server that predates this section ignores the
+  entry (an unknown capability), and a client that predates it never sends
+  one; the host then reports the state as unknown.
+
+The posh host keeps the last state it was told, with the time an agent reply
+last came back from the client and how its endpoint ended, in
+`agent/<stem>.state` beside its socket, so the cause can still be named after
+the endpoint has exited (FDR 0014, posh#273; `posh agent status`).
+
 ### 6. Negotiation
 
 This envelope is not backward compatible: a baseline peer would parse `ver` as a
