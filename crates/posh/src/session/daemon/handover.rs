@@ -1065,7 +1065,13 @@ mod tests {
     }
 
     fn spawn_role(role: &str, dir: &Path, name: &str, extra: &[(&str, &str)]) -> Child {
-        let mut c = Command::new(std::env::current_exe().unwrap());
+        // The trial (`trial`, `just debug-handover-trial`) runs the OLD
+        // daemon from another build's test binary.
+        let exe = match (role, std::env::var("POSH_HP_OLD_BIN")) {
+            ("old", Ok(old)) => PathBuf::from(old),
+            _ => std::env::current_exe().unwrap(),
+        };
+        let mut c = Command::new(exe);
         c.args(["--exact", TEST_PATH, "--nocapture", "--test-threads=1"])
             .env(ROLE, role)
             .env("POSH_HP_DIR", dir)
@@ -1615,6 +1621,38 @@ mod tests {
             lines_missing: missing,
             lines_doubled: doubled,
             exit_ok,
+        }
+    }
+
+    /// The trial (posh#276 step 4), never part of the gate: `just
+    /// debug-handover-trial`. Starts its own sessions (never a real one), each
+    /// with a numbered-line flood running, hands each to this build, A and B
+    /// alternating, from the OLD build named by `POSH_HP_OLD_BIN` (this build
+    /// when unset), and gives one verdict.
+    #[test]
+    #[ignore = "the trial: run by `just debug-handover-trial`, on the deputy's word"]
+    fn trial() {
+        let n: usize = std::env::var("POSH_HP_TRIAL_SESSIONS")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(4);
+        let mut failures = Vec::new();
+        for i in 0..n {
+            let (way, role) = if i % 2 == 0 { ("A", "verify_a") } else { ("B", "successor_b") };
+            for flood in [false, true] {
+                let r = run_load(&format!("trial{i}{flood}"), Some(role), flood);
+                let ok = r.lines_missing == 0 && r.lines_doubled == 0 && r.exit_ok;
+                eprintln!("TRIAL session {i} way {way} flood {flood}: {} {r:?}", if ok { "ok" } else { "FAILED" });
+                if !ok {
+                    failures.push(format!("session {i} way {way} flood {flood}: {r:?}"));
+                }
+            }
+        }
+        if failures.is_empty() {
+            eprintln!("TRIAL VERDICT: PASS ({} hand-overs)", n * 2);
+        } else {
+            eprintln!("TRIAL VERDICT: FAIL\n{}", failures.join("\n"));
+            panic!("trial failed");
         }
     }
 
