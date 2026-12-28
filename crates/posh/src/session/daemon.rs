@@ -23,6 +23,10 @@ use crate::util::{self, Error, Result};
 
 const SCROLLBACK: usize = 10_000;
 
+// posh#276 PROTOTYPE: handing the daemon to a new build. A child module so it
+// may reach the daemon's private state; nothing a user can start binds it.
+mod handover;
+
 /// A `.castx` recorder writing to a boxed sink (a file, in practice). Built
 /// when `$POSH_RECORD_FILE` is set (`posh --record FILE`); tees the session's
 /// raw PTY output so `poshterity replay` can reproduce the screen deterministically.
@@ -318,6 +322,49 @@ struct ClientConn {
     /// request) that never Inits, so it is sent no broadcast output
     /// (posh#239): the attach replay its Init triggers is its first screen.
     init_applied: bool,
+}
+
+impl ClientConn {
+    /// A never-Inited connection over `stream`: every field at its zero value
+    /// (the one place production builds a `ClientConn` literal, shared by the
+    /// accept path and the posh#276 hand-over restore).
+    fn fresh(stream: UnixStream, kind: SessionKind) -> ClientConn {
+        ClientConn {
+            stream,
+            read_buf: FrameBuffer::new(),
+            write_buf: Vec::new(),
+            rows: 0,
+            cols: 0,
+            caps: Vec::new(),
+            producer: None,
+            lossy: false,
+            coalesce: false,
+            coalesce_off: false,
+            pending_frame_start: None,
+            sb_floor: 0,
+            acked_sb_total: 0,
+            bytes_drained: 0,
+            last_drain_ms: util::now_ms(),
+            hiwater_mb: 0,
+            echo_flag: 0,
+            overlay_flag: 0,
+            record: introspect::ClientRecord::default(),
+            record_at: 0,
+            attach_pid: None,
+            last_input_ms: 0,
+            wants_activity: false,
+            activity_now: None,
+            activity_sent: None,
+            kind,
+            kind_sent: false,
+            wants_push_cmd: false,
+            push_offered: false,
+            visible_shaped_for: None,
+            regeometry_keyframe: None,
+            pacing: None,
+            init_applied: false,
+        }
+    }
 }
 
 /// See `ClientConn::regeometry_keyframe`.
@@ -1983,21 +2030,12 @@ pub(crate) fn session_spawn_env(
     ]
 }
 
-fn daemon_main(
-    cfg: &Config,
-    name: &str,
-    listener: UnixListener,
-    command: Option<Vec<String>>,
-    kind: SessionKind,
-    seed: Option<u64>,
-) -> ! {
+/// What a daemon process does first, whoever starts it (a new session, or the
+/// new owner after a posh#276 hand-over): stdio to /dev/null, the log, the
+/// panic hook, the signal handlers.
+fn daemon_process_init(cfg: &Config, name: &str) {
     util::redirect_stdio_devnull();
     let _ = util::log_init(&cfg.log_path(name));
-    // `posh --record FILE` names THIS session's recording. Take it out of the
-    // environment before the shell is spawned, so neither the shell's own
-    // `posh start` nor a push-cmd fork of this daemon records over it.
-    let record_file = std::env::var_os("POSH_RECORD_FILE");
-    std::env::remove_var("POSH_RECORD_FILE");
     // A daemon panic used to abort with no trace in the posh log (only the exit
     // paths that log first are visible), so a panic-death was indistinguishable
     // from a signal-kill. Record it before the default hook unwinds/aborts.
@@ -2010,6 +2048,86 @@ fn daemon_main(
     // signal now names itself in the teardown log instead of killing the daemon
     // silently under the default disposition (posh#136 silent-death diagnosis).
     util::install_daemon_signal_handlers();
+}
+
+/// How the shell's exit status is learned at teardown. Only the shell's
+/// parent can `wait()` for it, so after a posh#276 hand-over of kind B the new
+/// daemon asks the old process, which stayed behind as the caretaker.
+enum Reaper {
+    Own,
+    Caretaker(UnixStream),
+}
+
+/// A daemon ready to run: the state `daemon_main` builds for a new session
+/// and the posh#276 hand-over rebuilds for a resumed one.
+struct Daemon<'a> {
+    cfg: &'a Config,
+    name: String,
+    listener: UnixListener,
+    status_listener: Option<UnixListener>,
+    child: PtyChild,
+    term: Terminal,
+    clients: Vec<ClientConn>,
+    info_cmd: String,
+    cwd: String,
+    kind: SessionKind,
+    recorder: Option<SessionRecorder>,
+    seed: Option<u64>,
+    reaper: Reaper,
+    /// The hand-over control socket. `None` in production.
+    hand: Option<handover::Sender>,
+    /// A resumed daemon assumes the screen has had output (so an attach is
+    /// replayed).
+    resumed: bool,
+}
+
+impl Daemon<'_> {
+    /// A resumed daemon's first acts as the session's owner: the process
+    /// set-up, and its own pid in the status record.
+    fn announce_new_owner(&self) {
+        daemon_process_init(self.cfg, &self.name);
+        let pidfile = self.cfg.status_socket_path(&self.name).with_extension("pid");
+        let _ = std::fs::write(pidfile, std::process::id().to_string());
+        util::log_write(
+            "info",
+            &format!(
+                "daemon resumed after hand-over session={} build={} pid={}",
+                self.name,
+                env!("POSH_BUILD"),
+                std::process::id()
+            ),
+        );
+    }
+}
+
+fn daemon_main(
+    cfg: &Config,
+    name: &str,
+    listener: UnixListener,
+    command: Option<Vec<String>>,
+    kind: SessionKind,
+    seed: Option<u64>,
+) -> ! {
+    daemon_main_with(cfg, name, listener, command, kind, seed, None)
+}
+
+/// [`daemon_main`] with an optional posh#276 hand-over sender. Production
+/// passes `None`.
+fn daemon_main_with(
+    cfg: &Config,
+    name: &str,
+    listener: UnixListener,
+    command: Option<Vec<String>>,
+    kind: SessionKind,
+    seed: Option<u64>,
+    hand: Option<handover::Sender>,
+) -> ! {
+    daemon_process_init(cfg, name);
+    // `posh --record FILE` names THIS session's recording. Take it out of the
+    // environment before the shell is spawned, so neither the shell's own
+    // `posh start` nor a push-cmd fork of this daemon records over it.
+    let record_file = std::env::var_os("POSH_RECORD_FILE");
+    std::env::remove_var("POSH_RECORD_FILE");
     let socket_path = cfg.socket_path(name).expect("socket path");
     let cwd = std::env::current_dir()
         .map(|p| p.display().to_string())
@@ -2068,11 +2186,54 @@ fn daemon_main(
         let _ = l.set_nonblocking(true);
     }
 
+    run_daemon(Daemon {
+        cfg,
+        name: name.to_string(),
+        listener,
+        status_listener,
+        child,
+        term,
+        clients,
+        info_cmd,
+        cwd,
+        kind,
+        recorder,
+        seed,
+        reaper: Reaper::Own,
+        hand,
+        resumed: false,
+    })
+}
+
+/// Runs the daemon loop for `d` and tears the session down when it ends. The
+/// one place both a new session and a posh#276 resumed one run from.
+fn run_daemon(d: Daemon<'_>) -> ! {
+    let Daemon {
+        cfg,
+        name,
+        listener,
+        status_listener,
+        child,
+        mut term,
+        mut clients,
+        info_cmd,
+        cwd,
+        kind,
+        recorder,
+        seed,
+        reaper,
+        mut hand,
+        resumed,
+    } = d;
+    let name = name.as_str();
+    let socket_path = cfg.socket_path(name).expect("socket path");
+    let status_sock = cfg.status_socket_path(name);
+    let status_pidfile = status_sock.with_extension("pid");
     let end = daemon_loop(
         &listener,
         status_listener.as_ref(),
         name,
-        &cfg.group,
+        cfg,
         &child,
         &mut term,
         &mut clients,
@@ -2081,7 +2242,14 @@ fn daemon_main(
         kind,
         recorder,
         seed,
+        hand.as_mut(),
+        resumed,
     );
+    // posh#276: the new owner holds the sockets now; this process only waits
+    // for the shell and reports its status. Touch nothing on disk.
+    if let Some(c) = hand.as_mut().and_then(|h| h.committed.take()) {
+        handover::become_caretaker(c, child.pid, child.master);
+    }
     // The status socket is introspection, not a rendezvous: always removed.
     drop(status_listener);
     let _ = std::fs::remove_file(&status_sock);
@@ -2093,11 +2261,18 @@ fn daemon_main(
     // process group regardless — background jobs survive the shell's own
     // exit and must not outlive the session.
     util::log_write("info", &format!("shutting down daemon session={name}"));
-    let reaped = util::try_reap(child.pid);
+    let reaped = match &reaper {
+        Reaper::Own => util::try_reap(child.pid),
+        Reaper::Caretaker(_) => None,
+    };
     util::kill_pgroup(child.pid, libc::SIGHUP);
     std::thread::sleep(std::time::Duration::from_millis(500));
     util::kill_pgroup(child.pid, libc::SIGKILL);
-    let status = reaped.unwrap_or_else(|| util::reap(child.pid));
+    let status = match &reaper {
+        Reaper::Own => reaped.unwrap_or_else(|| util::reap(child.pid)),
+        // Exit status 1 when the caretaker is gone and never said.
+        Reaper::Caretaker(conn) => handover::caretaker_status(conn).unwrap_or(1 << 8),
+    };
     util::close_fd(child.master);
     let code = util::exit_code(status);
     // Tell attached clients WHY (posh#194; its own record ahead of Exit, so
@@ -2176,7 +2351,7 @@ fn daemon_loop(
     listener: &UnixListener,
     status: Option<&UnixListener>,
     name: &str,
-    group: &str,
+    cfg: &Config,
     child: &PtyChild,
     term: &mut Terminal,
     clients: &mut Vec<ClientConn>,
@@ -2185,10 +2360,14 @@ fn daemon_loop(
     kind: SessionKind,
     mut recorder: Option<SessionRecorder>,
     seed: Option<u64>,
+    mut hand: Option<&mut handover::Sender>,
+    resumed: bool,
 ) -> caps::SessionEnd {
+    let group = cfg.group.as_str();
     let listener_fd = listener.as_raw_fd();
     let pty_fd = child.master;
-    let mut has_pty_output = false;
+    // A resumed daemon cannot tell whether the screen has had output.
+    let mut has_pty_output = resumed;
     let mut filter = ScreenSwitchFilter::default();
     let err_events = libc::POLLHUP | libc::POLLERR | libc::POLLNVAL;
     // t=0 for recording timestamps (only used when recorder.is_some()).
@@ -2304,6 +2483,19 @@ fn daemon_loop(
             }
             None => usize::MAX,
         };
+        // posh#276: the hand-over control socket and its one connection, when a
+        // test bound one. Appended last, like the status socket.
+        let hand_idx = match hand.as_deref() {
+            Some(h) => {
+                fds.push(util::pollfd(h.listener_fd(), libc::POLLIN));
+                let conn = h.conn_fd().map(|f| {
+                    fds.push(util::pollfd(f, libc::POLLIN));
+                    fds.len() - 1
+                });
+                Some((fds.len() - 1 - conn.is_some() as usize, conn))
+            }
+            None => None,
+        };
 
         // Block until an fd is ready or the nearest paced send opportunity
         // (posh#225): `-1` while no paced client owes a frame or a history
@@ -2318,6 +2510,45 @@ fn daemon_loop(
             Err(e) => {
                 util::log_write("error", &format!("poll failed: {e}"));
                 break 'daemon caps::SessionEnd::Failed;
+            }
+        }
+
+        // posh#276 PROTOTYPE: serve the hand-over control socket FIRST, before
+        // this iteration reads the PTY, so a commit leaves the unread output in
+        // the kernel buffer for the new owner. Never reached in production
+        // (`hand` is `None`).
+        if let (Some(h), Some((li, conn))) = (hand.as_deref_mut(), hand_idx) {
+            let l_ready = fds[li].revents & libc::POLLIN != 0;
+            let c_ready = conn.is_some_and(|ci| fds[ci].revents & (libc::POLLIN | err_events) != 0);
+            if l_ready || c_ready {
+                let busy = if overlay.is_some() {
+                    Some("an escape overlay is up")
+                } else if modal.is_some() {
+                    Some("an app modal is up")
+                } else if recorder.is_some() {
+                    Some("a recording is on")
+                } else if term.mid_escape() || !filter.held.is_empty() {
+                    Some("the output is mid-escape")
+                } else {
+                    None
+                };
+                let mut v = handover::View {
+                    term: &*term,
+                    clients: &mut *clients,
+                    master: pty_fd,
+                    shell_pid: child.pid,
+                    listener: listener_fd,
+                    status: status.map(|l| l.as_raw_fd()),
+                    cfg,
+                    name,
+                    kind,
+                    info_cmd,
+                    cwd,
+                    busy,
+                };
+                if h.serve(l_ready, c_ready, &mut v) {
+                    break 'daemon caps::SessionEnd::Killed;
+                }
             }
         }
 
@@ -2418,41 +2649,7 @@ fn daemon_loop(
                     "info",
                     &format!("client connected fd={}", stream.as_raw_fd()),
                 );
-                clients.push(ClientConn {
-                    stream,
-                    read_buf: FrameBuffer::new(),
-                    write_buf: Vec::new(),
-                    rows: 0,
-                    cols: 0,
-                    caps: Vec::new(),
-                    producer: None,
-                    lossy: false,
-                    coalesce: false,
-                    coalesce_off: false,
-                    pending_frame_start: None,
-                    sb_floor: 0,
-                    acked_sb_total: 0,
-                    bytes_drained: 0,
-                    last_drain_ms: util::now_ms(),
-                    hiwater_mb: 0,
-                    echo_flag: 0,
-                    overlay_flag: 0,
-                    record: introspect::ClientRecord::default(),
-                    record_at: 0,
-                    attach_pid: None,
-                    last_input_ms: 0,
-                    wants_activity: false,
-                    activity_now: None,
-                    activity_sent: None,
-                    kind,
-                    kind_sent: false,
-                    wants_push_cmd: false,
-                    push_offered: false,
-                    visible_shaped_for: None,
-                    regeometry_keyframe: None,
-                    pacing: None,
-                    init_applied: false,
-                });
+                clients.push(ClientConn::fresh(stream, kind));
             }
         }
 
@@ -3279,7 +3476,11 @@ mod tests {
         let child = pty::spawn_shell(Some(&command), 24, 80, &[], None).unwrap();
         util::set_nonblocking(child.master).unwrap();
         let (child_pid, master) = (child.pid, child.master);
-        let (name, group) = (name.to_string(), cfg.group.clone());
+        let name = name.to_string();
+        let thread_cfg = Config {
+            socket_dir: cfg.socket_dir.clone(),
+            group: cfg.group.clone(),
+        };
         let thread = std::thread::spawn(move || {
             let mut term = Terminal::with_scrollback(24, 80, SCROLLBACK);
             let mut clients = Vec::new();
@@ -3287,7 +3488,7 @@ mod tests {
                 &listener,
                 None,
                 &name,
-                &group,
+                &thread_cfg,
                 &child,
                 &mut term,
                 &mut clients,
@@ -3296,6 +3497,8 @@ mod tests {
                 kind,
                 None,
                 None,
+                None,
+                false,
             )
         });
         TestDaemon {

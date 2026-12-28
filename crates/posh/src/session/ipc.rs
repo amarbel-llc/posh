@@ -288,6 +288,13 @@ impl<T: FrameTag> TaggedFrameBuffer<T> {
         self.buf.extend_from_slice(data);
     }
 
+    /// Bytes received but not yet returned as a frame (a partial frame, or
+    /// whole ones not yet taken). posh#276: a hand-over passes them on with
+    /// the socket, so the stream stays framed across the change of owner.
+    pub fn pending(&self) -> &[u8] {
+        &self.buf[self.head..]
+    }
+
     /// Reads once from the fd. Returns Ok(0) on EOF; WouldBlock propagates.
     pub fn read_from(&mut self, fd: RawFd) -> std::io::Result<usize> {
         let mut tmp = [0u8; 4096];
