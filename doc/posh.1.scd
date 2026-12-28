@@ -499,23 +499,46 @@ Local persistence over Unix sockets.
 	(_agent service off: no posh session to this host is open_), and
 	*--raw* shows it as _agent_service=on_, _off-no-session_ or
 	_off-no-agent_. The same state rides every heartbeat, so the host
-	knows why it is refused (see *agent status*).
+	knows why it is refused (see *agent status*). The KEEP column (and
+	_keep=_ in *--raw*) shows when an *agent keep* ends.
 
 *agent* *status* (alias: *agent st*)
 	Run on a host a client forwards its agent to. Prints one line —
 	_posh agent: ok: ..._ or _posh agent: FAIL: ..._ — naming why the
 	forwarded agent does or does not work here now, and when a request
 	was last served: it works; no posh session to this host is open on
-	the client (the agent is served only while one is, and a minute
-	after the last one closes the endpoint exits and _agent/sock_ is
-	refused — this is by design); the client forwards no agent; another
-	endpoint holds _agent/sock_ and cannot serve while one could; the
+	the client (the agent is served only while one is, or an *agent
+	keep* lasts, and a minute after the last one closes the endpoint
+	exits and _agent/sock_ is refused — this is by design); the client
+	forwards no agent; another endpoint holds _agent/sock_ and cannot
+	serve while one could; the
 	link to the client was lost while it was serving; there is no posh
 	agent endpoint at all; or posh's agent works but _$SSH_AUTH_SOCK_
 	names something that fails. The cause is still named after the
 	endpoint has exited: each endpoint keeps a small state record
 	(_agent/<stem>.state_) beside its socket. Exit status 0 when it
 	works, 1 otherwise.
+
+*agent* *keep* [_user_*@*]_host_ [_DURATION_|*off*]
+	Run on the client. Keeps your agent served on _host_ with no window
+	open, so work left running there can still sign, for _DURATION_
+	from now: one or more number-unit pairs, units *s*, *m*, *h*, *d*
+	(_90m_, _8h_, _1h30m_); a bare number is refused. The default is
+	8 h, the most 7 d. It prints when the keep ends. Running it again
+	replaces the end; *off* ends it now, and never starts an endpoint.
+	While it lasts, any process on _host_ that can reach _agent/sock_
+	can ask your agent to sign, exactly as while a window is open. The
+	keep is a state of the mux endpoint: it is set on every endpoint
+	running for _host_ (one an attach with *-4* started included), and
+	if none is running the default one is started here, in the
+	foreground, so a host-key or password prompt is answered (with no
+	agent to forward it refuses first). It ends with the endpoint (a
+	reboot of this machine ends it), and nothing restores it. It ends
+	at the earlier of its wall-clock end and its end on the machine's
+	monotonic clock, so neither a sleeping machine nor a clock set back
+	stretches it (a clock set forward ends it early). *mux ls* shows it,
+	and the endpoint log says when it was set, by which pid, and how it
+	ended. *POSH_MUX=0* makes it an error.
 
 # REMOTE COMMANDS
 
@@ -760,7 +783,8 @@ _POSH_MUX_PERSIST_
 	lingering — the linger keeps only the connection warm for the next
 	invocation. The value governs only that post-invocation window: a
 	freshly spawned endpoint always waits a short spawn grace for its
-	first invocation to register, even at *0*.
+	first invocation to register, even at *0*. While an *agent keep*
+	lasts there is no linger; it starts when the keep ends.
 
 _POSH_SSH_SHARE_
 	Share one ssh login between the control ssh connections of one

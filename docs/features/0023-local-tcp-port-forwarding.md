@@ -178,8 +178,9 @@ A session invocation holds a session ref on the endpoint, and FDR 0014 makes
 agent forwarding serviceable exactly while one is held. A `-N` invocation is
 not a session. If it held a session ref, a forward left running would expose
 the user's agent to the remote host for as long as it ran, with no terminal
-attached: the standing connection that FDR 0014 leaves unoffered until its
-consent surface is designed.
+attached: a standing connection, which FDR 0014 offers only as the
+operator's named, timed `posh agent keep` (since 2026-12-28); a forward
+never serves the agent.
 
 So a forward registration is a separate kind of claim (a **hold**): it keeps
 the endpoint and its connection alive, and it does not turn agent service on.

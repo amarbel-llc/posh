@@ -193,7 +193,8 @@ const FOOTER: [&str; 2] = [
     "SELF: the build the long-lived daemon actually runs (an upgrade on disk does not change it; \
      blank = a pre-self-ident daemon)",
     "REMOTE: the endpoint's build (unknown before RFC 0013, or mid-reconnect) \u{b7} \
-     CHANNELS: agent/session \u{b7} --raw: the full status lines",
+     CHANNELS: agent/session \u{b7} KEEP: when a `posh agent keep` ends \u{b7} \
+     --raw: the full status lines",
 ];
 
 /// The header record: columns, the STATUS-dot legend, the key, and the
@@ -213,6 +214,7 @@ fn header() -> Value {
             {"name": "CHANNELS", "role": "pin"},
             {"name": "REFS", "role": "pin"},
             {"name": "LINGER", "role": "pin"},
+            {"name": "KEEP", "role": "pin"},
         ],
         "legend": [
             {"sev": Health::Live.sev(), "glyph": "\u{25cf}", "label": Health::Live.label()},
@@ -240,21 +242,29 @@ fn row(e: &Entry) -> Value {
             e.role.label(),
             dot(e.health),
             {"spans": [{"text": e.note, "sev": "muted"}]},
-            "", "", "", "", "", "", "",
+            "", "", "", "", "", "", "", "",
         ]});
     }
-    let (state, slf, remote, refs, linger) = match e.role {
+    let (state, slf, remote, refs, linger, keep) = match e.role {
         Role::Client => (
             e.field("state").to_string(),
             e.field("self").to_string(),
             e.field("remote").to_string(),
             e.field("refs").to_string(),
             e.field("linger").to_string(),
+            keep_cell(e.field("keep")),
         ),
         // A served peer is a process of THIS host serving a remote's
         // agent: its build is the line's prefix; the remote's build is not
-        // reported on that line; refs/linger are a client daemon's.
-        Role::Served => ("serving".to_string(), e.build.clone(), String::new(), String::new(), String::new()),
+        // reported on that line; refs/linger/keep are a client daemon's.
+        Role::Served => (
+            "serving".to_string(),
+            e.build.clone(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ),
     };
     let agent_channels = match e.role {
         Role::Client => e.field("channels"),
@@ -276,7 +286,17 @@ fn row(e: &Entry) -> Value {
         format!("{agent_channels}/{}", e.field("session_channels")),
         refs,
         linger,
+        keep,
     ]})
+}
+
+/// `keep=2026-12-28T11:40:00Z` → `until 12-28 11:40Z` (`posh agent keep`,
+/// FDR 0014); blank for `none` or a daemon that does not report it.
+fn keep_cell(v: &str) -> String {
+    match (v.get(5..10), v.get(11..16)) {
+        (Some(day), Some(time)) if v.ends_with('Z') => format!("until {day} {time}Z"),
+        _ => String::new(),
+    }
 }
 
 /// The full NDJSON stream (header, then one row per entry).
@@ -324,7 +344,7 @@ mod tests {
             .collect();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0]["empty"], EMPTY);
-        assert_eq!(records[0]["columns"].as_array().unwrap().len(), 11);
+        assert_eq!(records[0]["columns"].as_array().unwrap().len(), 12);
         assert_eq!(records[0]["legend"].as_array().unwrap().len(), 3);
         // The key rides the header as §6.1 footer lines (bare strings =
         // muted prose), one per FOOTER entry.
@@ -394,5 +414,18 @@ mod tests {
         assert_eq!(cells[5], "", "no remote= reported");
         assert_eq!(cells[6], "", "peer=none reads blank");
         assert_eq!(cells[8], "0/", "session_channels unreported");
+        assert_eq!(cells[11], "", "keep unreported");
+    }
+
+    #[test]
+    fn the_keep_column_shows_when_a_keep_ends_and_nothing_without_one() {
+        let kept = LIVE.replace(" refs=3", " keep=2026-12-28T11:40:00Z refs=3");
+        let none = LIVE.replace(" refs=3", " keep=none refs=3");
+        let raw = format!("{kept}{none}");
+        let entries = entries_from_raw(&raw, mux::ENDPOINT_LS_EMPTY);
+        let cell = |e: &Entry| row(e)["cells"][11].clone();
+        assert_eq!(cell(&entries[0]), "until 12-28 11:40Z");
+        assert_eq!(cell(&entries[1]), "");
+        assert_eq!(header()["columns"][11]["name"], "KEEP");
     }
 }

@@ -417,7 +417,8 @@ pub fn render(obs: &Observation, v: &Verdict) -> String {
         ),
         Verdict::NoSession { ended } => format!(
             "FAIL: {client} serves its agent here only while a posh session to this host is open \
-             on it, and none is{} (FDR 0014)",
+             on it, or a keep lasts, and neither is{}; to serve it with no window open, run \
+             `posh agent keep` for this host on {client} (FDR 0014)",
             if *ended { "; its endpoint has exited" } else { "" }
         ),
         Verdict::ClientForwardsNoAgent => {
@@ -670,6 +671,7 @@ mod tests {
         assert_eq!(verdict(&o), Verdict::NoSession { ended: false });
         let line = render(&o, &verdict(&o));
         assert!(line.contains("only while a posh session"), "{line}");
+        assert!(line.contains("posh agent keep"), "the verdict names the remedy: {line}");
         assert!(line.contains("last served"), "{line}");
     }
 

@@ -167,7 +167,9 @@ The `POSH_MUX_PERSIST` linger is a standing connection only in the transport
 sense, not the consent sense: agent service is structurally off while
 lingering (`MuxState::serviceable`), so no consent surface is required for
 it. Should a serviceable standing connection ever be wanted, THIS record
-must first specify its flag surface and consent semantics.
+must first specify its flag surface and consent semantics. (It was wanted:
+the operator ruled for the keep on 2026-12-28, specified below as the one
+opt-in; without it the session-bound behaviour still holds.)
 
 ### Wire reconnect (2026-08-20, posh#162): the endpoint survives remote loss
 
@@ -445,9 +447,73 @@ the last window closes, the operator chose: an explicit
 `posh agent keep HOST [DURATION]` that holds agent service for that host
 with no window open, is shown in `mux ls`, and ends by itself (8 h unless
 given) or at once with `off`. This is the "serviceable standing connection"
-the 2026-08-04 decision says must first be specified here; its flag surface
-and consent semantics are specified in the slice that builds it. Until then
-the 2026-08-04 behaviour stands.
+the 2026-08-04 decision says must first be specified here; the next section
+specifies it.
+
+### The keep (posh#273): a serviceable standing connection, opted into by name
+
+**Flag surface.** One verb, run on the client host:
+
+- `posh agent keep [user@]HOST [DURATION]` keeps agent service on for HOST
+  for DURATION from now, with or without a window open, and prints the
+  moment it ends: `posh: the agent is kept on HOST until
+  2026-12-28T11:40:00Z (8h); end it with: posh agent keep HOST off`.
+  DURATION is one or more number-unit pairs, units `s`, `m`, `h`, `d`
+  (`90m`, `1h30m`, `2d`); a bare number is refused, as an ambiguous unit
+  is. Absent, it is `8h`. At most `7d`, which catches a typo (`800h`)
+  without limiting any real use; any keep can be renewed.
+- Running it again replaces the end: `keep HOST 1h` after `keep HOST 8h`
+  shortens it. There is one keep per endpoint, never a stack.
+- `posh agent keep [user@]HOST off` ends it now. It never starts an
+  endpoint; with none running it says that nothing is kept.
+- No environment variable, config key or default sets a keep. `POSH_MUX=0`
+  makes the verb an error: the keep is a state of the mux endpoint.
+
+**What it holds.** The keep is a state of the client host's mux endpoint for
+HOST (`MuxState`), not a session ref and not an IPC connection: the command
+sets it and exits. While it is set, agent channels are serviced exactly as
+while a window is open (`MuxState::serviceable` is `refs > 0 || kept`), the
+endpoint does not linger or exit, and it reconnects after a lost wire as it
+does for a held ref. When the keep ends, by `off` or by its time running
+out, service goes off at once if no window is open, and the usual
+`POSH_MUX_PERSIST` linger and exit follow. The verb acts on every endpoint
+running for HOST, found by the `.dest` file each writes beside its socket,
+whatever its family, port range or RFC 0011 §6 variant: an attach with `-4`
+has an endpoint of its own, and a keep that started a second one would
+leave two contesting `agent/sock`. Only when none runs does it start the
+default endpoint, in the foreground, as `posh -N -L` does (FDR 0023), so a
+host-key or password prompt is answered; with no agent to forward it
+refuses before any prompt. An endpoint that forwards no agent refuses the
+keep, and nothing is kept there.
+
+**Consent semantics.**
+
+- **Only the operator's explicit command sets a keep**, and it always has an
+  end, kept on two clocks and reached at the earlier: the wall clock, so a
+  client host that sleeps does not stretch it, and the monotonic clock, so
+  a wall clock set back does not either (one set forward ends it early).
+- **It is visible wherever service is.** `mux ls` shows a KEEP column (the
+  end time; blank when none) and `mux ls --raw` shows `keep=<UTC>|none`; the
+  endpoint log says `agent keep set: until … (asked by pid=…)`, `agent keep
+  ended: off was asked`, or `agent keep ended: its time ran out`, and the
+  agent-service line, when service turns on, says `kept by posh agent keep
+  until …` if no window is open, or adds `kept until …` if one is.
+- **It does not outlive its endpoint.** A client host reboot, or anything
+  that ends the endpoint daemon, ends the keep, and nothing restores it.
+- **What it exposes:** for its duration, any process on HOST that can reach
+  `agent/sock` can ask the client host's agent to sign, as while a window is
+  open. That is the point of it, and why it is named, timed and shown.
+- **Who can set one:** any process of the operator's uid on the client
+  host, through the mux socket. This adds no authority such a process lacks
+  today: holding a `MuxSessionRef` from a background process serves the
+  agent just as long. Confining who may talk to the mux socket (as FDR 0022
+  confines session attach) would cover both, and is not part of the keep.
+
+**Wire.** None changed. The host is told `AGENT_SERVICE` serving
+(RFC 0011 §5.1), as for a window; the keep is a client-host matter. The
+endpoint's IPC gains `Keep` (client → endpoint: the duration in ms, 0 = off)
+and `KeepAck` (the end it set, or the refusal in words); an endpoint
+started by an older posh does not answer, and the verb says so.
 
 ## Limitations
 
@@ -501,10 +567,11 @@ the 2026-08-04 behaviour stands.
   connection with no open `session` channel does not service agent channels, so
   exposure is held to the union of session lifetimes — no worse than today,
   where the agent stream dies with its session. The standing-connection
-  question is now DECIDED (2026-08-04, above): unoffered; the session-bound
-  behaviour is the only conforming one, and any future serviceable standing
-  connection must first be specified here (flag surface and consent
-  semantics).
+  question was DECIDED twice: unoffered (2026-08-04), then offered as the
+  operator's named, timed keep (2026-12-28, `posh agent keep`, above) —
+  the one opt-in that serves with no session, specified here with its flag
+  surface and consent semantics. Without a keep, exposure is still the
+  union of session lifetimes.
 - **Scope is still the agent path only.** Session transport, roaming, and the ssh
   bootstrap are untouched by *this record*; RFC 0011's envelope is shared
   machinery, and the broader transport consolidation remains #54's job.

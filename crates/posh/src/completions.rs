@@ -174,7 +174,7 @@ _posh_completions() {
       COMPREPLY=($(compgen -W "ls" -- "$cur"))
       ;;
     agent)
-      COMPREPLY=($(compgen -W "status" -- "$cur"))
+      COMPREPLY=($(compgen -W "status keep" -- "$cur"))
       ;;
     *)
       ;;
@@ -223,7 +223,7 @@ const ZSH_COMPLETIONS: &str = r#"_posh() {
         'kill:Kill a session'
         'history:Output session scrollback'
         'mux:Per-destination mux endpoint status'
-        'agent:Whether the forwarded agent works on this host, and why not'
+        'agent:The forwarded agent: whether it works here (status), or keep it served on a host (keep)'
         'server:Start a roaming remote server'
         'client:Connect to a posh server over UDP'
         'version:Show version'
@@ -258,7 +258,7 @@ const ZSH_COMPLETIONS: &str = r#"_posh() {
           _values 'mux verb' 'ls'
           ;;
         agent)
-          _values 'agent verb' 'status'
+          _values 'agent verb' 'status' 'keep'
           ;;
         start|s)
           # Strict create: hosts (typed on toward `host:session`) and the
@@ -493,7 +493,7 @@ complete -c posh -n $no_subcmd -a completions -d 'Shell completion scripts'
 complete -c posh -n $no_subcmd -a kill -d 'Kill a session'
 complete -c posh -n $no_subcmd -a history -d 'Output session scrollback'
 complete -c posh -n $no_subcmd -a mux -d 'Per-destination mux endpoint status'
-complete -c posh -n $no_subcmd -a agent -d 'Whether the forwarded agent works on this host, and why not'
+complete -c posh -n $no_subcmd -a agent -d 'The forwarded agent: whether it works here (status), or keep it served on a host (keep)'
 complete -c posh -n $no_subcmd -a server -d 'Start a roaming remote server'
 complete -c posh -n $no_subcmd -a client -d 'Connect to a posh server over UDP'
 complete -c posh -n $no_subcmd -a version -d 'Show version'
@@ -530,6 +530,7 @@ complete -c posh -n "__fish_seen_subcommand_from server" -a 'new relay agent' -d
 
 complete -c posh -n "__fish_seen_subcommand_from mux" -a ls -d 'Mux endpoint table (--raw: status lines)'
 complete -c posh -n "__posh_subcommand_is agent" -a status -d 'One line: does the forwarded agent work here, and if not, why'
+complete -c posh -n "__posh_subcommand_is agent" -a keep -d 'Keep the agent served on a host with no window open, for a time'
 complete -c posh -n "__fish_seen_subcommand_from list" -l short -d 'Short output'
 complete -c posh -n "__fish_seen_subcommand_from list" -l json -s j -d 'JSON output'
 complete -c posh -n "__fish_seen_subcommand_from list" -l watch -s w -d 'Live-refresh the session table'

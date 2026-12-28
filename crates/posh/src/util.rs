@@ -89,6 +89,15 @@ pub fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+/// Wall-clock milliseconds since the epoch: for a moment that must mean
+/// the same thing to another process, or keep counting across a suspend
+/// ([`now_ms`] does neither).
+pub fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
 /// The default-on env-gate parser shared by the promoted opt-out gates
 /// (`POSH_MUX`, `POSH_MUX_SESSIONS`, `POSH_CONGESTION`, `POSH_ECHO_ESCALATE`): ON unless the value, trimmed and
 /// ASCII-lowercased, is one of the explicit off spellings. Unset, empty,

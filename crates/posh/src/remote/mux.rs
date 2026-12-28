@@ -200,9 +200,17 @@ pub struct MuxState {
     /// agent channels serviceable, so `posh -N -L` left running does not
     /// expose the agent with no session attached.
     holds: usize,
+    /// The keep (FDR 0014, posh#273): `posh agent keep` holds agent service
+    /// on with no window open until this WALL-CLOCK moment (unix ms), so a
+    /// client host that sleeps does not stretch it. Not tied to any IPC
+    /// connection: the verb sets it and exits.
+    keep_until: Option<u64>,
+    /// The same end on the monotonic clock: the keep ends at whichever
+    /// comes first, so a wall clock stepped back cannot stretch it either.
+    keep_until_mono: Option<u64>,
     linger_ms: u64,
-    /// `Some(deadline)` exactly while `refs == 0 && holds == 0` (the linger
-    /// window).
+    /// `Some(deadline)` exactly while `refs == 0 && holds == 0` and no keep
+    /// is set (the linger window).
     linger_deadline: Option<u64>,
 }
 
@@ -211,9 +219,44 @@ impl MuxState {
         MuxState {
             refs: 0,
             holds: 0,
+            keep_until: None,
+            keep_until_mono: None,
             linger_ms,
             linger_deadline: Some(now.saturating_add(linger_ms.max(SPAWN_GRACE_MS))),
         }
+    }
+
+    /// `posh agent keep`: serve for `duration_ms` from now — `now` on the
+    /// monotonic clock, `now_wall` on the wall clock (unix ms) — replacing
+    /// any earlier keep; the linger is cancelled while it lasts. Returns the
+    /// wall-clock end.
+    pub fn set_keep(&mut self, duration_ms: u64, now: u64, now_wall: u64) -> u64 {
+        let until = now_wall.saturating_add(duration_ms);
+        self.keep_until = Some(until);
+        self.keep_until_mono = Some(now.saturating_add(duration_ms));
+        self.linger_deadline = None;
+        until
+    }
+
+    /// Ends the keep (`off`, or its time ran out), arming the linger from
+    /// `now` when nothing else holds the endpoint. Whether one was set.
+    pub fn end_keep(&mut self, now: u64) -> bool {
+        let had = self.keep_until.take().is_some();
+        self.keep_until_mono = None;
+        self.arm_linger_if_unclaimed(now);
+        had
+    }
+
+    pub fn keep_until(&self) -> Option<u64> {
+        self.keep_until
+    }
+
+    /// Whether the keep's time has run out, by either clock: the wall
+    /// clock (a sleeping host does not stretch it) or the monotonic one (a
+    /// wall clock stepped back does not either).
+    pub fn keep_due(&self, now: u64, now_wall: u64) -> bool {
+        self.keep_until.is_some_and(|t| now_wall >= t)
+            || self.keep_until_mono.is_some_and(|t| now >= t)
     }
 
     /// A `MuxSessionRef` landed: agent service on, linger cancelled.
@@ -244,7 +287,11 @@ impl MuxState {
     }
 
     fn arm_linger_if_unclaimed(&mut self, now: u64) {
-        if self.refs == 0 && self.holds == 0 && self.linger_deadline.is_none() {
+        if self.refs == 0
+            && self.holds == 0
+            && self.keep_until.is_none()
+            && self.linger_deadline.is_none()
+        {
             self.linger_deadline = Some(now.saturating_add(self.linger_ms));
         }
     }
@@ -257,10 +304,11 @@ impl MuxState {
         self.holds
     }
 
-    /// The FDR 0014 M1 gate: agent channels are serviced iff a session ref is
-    /// held. Enforced client-side — the side whose agent is exposed.
+    /// The FDR 0014 gate: agent channels are serviced iff a session ref is
+    /// held or the operator's keep is set. Enforced client-side — the side
+    /// whose agent is exposed.
     pub fn serviceable(&self) -> bool {
-        self.refs > 0
+        self.refs > 0 || self.keep_until.is_some()
     }
 
     /// Whether the linger clock is armed (refs == 0, window not yet checked).
@@ -278,6 +326,113 @@ impl MuxState {
     /// expiry), for folding into its poll deadline. `None` while referenced.
     pub fn next_deadline(&self) -> Option<u64> {
         self.linger_deadline
+    }
+}
+
+/// `posh agent keep HOST` with no duration: the operator's 8 h (posh#273).
+pub const DEFAULT_KEEP_MS: u64 = 8 * 3_600_000;
+
+/// The longest keep one command sets (FDR 0014): it catches a typo such as
+/// `800h`; any keep can be renewed.
+pub const MAX_KEEP_MS: u64 = 7 * 86_400_000;
+
+/// A keep DURATION: one or more number-unit pairs, units `s` `m` `h` `d`
+/// (`90m`, `1h30m`). A bare number is refused, as an ambiguous unit is;
+/// so are zero and anything past [`MAX_KEEP_MS`].
+pub fn parse_keep_duration(text: &str) -> std::result::Result<u64, String> {
+    let refuse = || {
+        format!("{text:?} is not a keep duration: give a number and a unit, s, m, h or d (90m, 8h, 1h30m), at most 7d")
+    };
+    let mut total: u64 = 0;
+    let mut digits = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            digits.push(ch);
+            continue;
+        }
+        let unit_ms: u64 = match ch {
+            's' => 1_000,
+            'm' => 60_000,
+            'h' => 3_600_000,
+            'd' => 86_400_000,
+            _ => return Err(refuse()),
+        };
+        let n: u64 = digits.parse().map_err(|_| refuse())?;
+        digits.clear();
+        total = n
+            .checked_mul(unit_ms)
+            .and_then(|ms| total.checked_add(ms))
+            .ok_or_else(refuse)?;
+    }
+    if !digits.is_empty() || total == 0 || total > MAX_KEEP_MS {
+        return Err(refuse());
+    }
+    Ok(total)
+}
+
+/// `MuxTag::Keep` payload: how long to keep from now, in ms; `0` ends the
+/// keep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeepRequest {
+    pub duration_ms: u64,
+}
+
+impl KeepRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        self.duration_ms.to_le_bytes().to_vec()
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<KeepRequest> {
+        let bytes: [u8; 8] = payload.try_into().ok()?;
+        Some(KeepRequest {
+            duration_ms: u64::from_le_bytes(bytes),
+        })
+    }
+}
+
+/// `MuxTag::KeepAck` payload: a kind byte, then the kind's fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeepAck {
+    /// Kind 0: kept until this wall-clock moment (unix ms, u64 LE).
+    Kept { until_ms: u64 },
+    /// Kind 1: `off` done; a byte, 1 when a keep was set.
+    Ended { was_kept: bool },
+    /// Kind 2: nothing kept; why, in UTF-8.
+    Refused { text: String },
+}
+
+impl KeepAck {
+    pub fn encode(&self) -> Vec<u8> {
+        match self {
+            KeepAck::Kept { until_ms } => {
+                let mut out = vec![0];
+                out.extend_from_slice(&until_ms.to_le_bytes());
+                out
+            }
+            KeepAck::Ended { was_kept } => vec![1, u8::from(*was_kept)],
+            KeepAck::Refused { text } => {
+                let mut out = vec![2];
+                out.extend_from_slice(text.as_bytes());
+                out
+            }
+        }
+    }
+
+    pub fn decode(payload: &[u8]) -> Option<KeepAck> {
+        let (kind, rest) = payload.split_first()?;
+        match *kind {
+            0 => Some(KeepAck::Kept {
+                until_ms: u64::from_le_bytes(rest.try_into().ok()?),
+            }),
+            1 => match rest {
+                [b] => Some(KeepAck::Ended { was_kept: *b != 0 }),
+                _ => None,
+            },
+            2 => Some(KeepAck::Refused {
+                text: String::from_utf8_lossy(rest).into_owned(),
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -385,11 +540,21 @@ pub enum MuxTag {
     /// 1 when the forwards are gone for good (the invocation should exit),
     /// then UTF-8 text.
     ForwardNotice = 14,
+    /// Client → mux (FDR 0014, posh#273): [`KeepRequest`] — keep agent
+    /// service on for this long with no window open, or end the keep (0).
+    /// Not tied to the connection: the keep outlives it. Additive like
+    /// `ForwardAdd`: a daemon that predates it never acks, which the verb
+    /// reports. No [`MUX_PROTO_STAMP`] generation changes.
+    Keep = 15,
+    /// Mux → client: [`KeepAck`].
+    KeepAck = 16,
 }
 
 impl MuxTag {
     fn from_u8(b: u8) -> Option<MuxTag> {
         Some(match b {
+            15 => MuxTag::Keep,
+            16 => MuxTag::KeepAck,
             12 => MuxTag::ForwardAdd,
             13 => MuxTag::ForwardAck,
             14 => MuxTag::ForwardNotice,
@@ -745,6 +910,9 @@ enum MuxSessionVerb {
     Close(Vec<u8>),
     /// FDR 0023: the `ForwardAdd` body (the listeners live in `mux_loop`).
     ForwardAdd(Vec<u8>),
+    /// FDR 0014: the `Keep` body (ending a keep closes agent channels,
+    /// which live in `mux_loop`).
+    Keep(Vec<u8>),
 }
 
 /// `MuxTag::ForwardAck` payload: a status byte (0 = every listener bound,
@@ -873,7 +1041,7 @@ struct MuxStatusCtx<'a> {
 /// agent forwarding even possible here".
 fn status_line(ctx: &MuxStatusCtx, state: &MuxState) -> String {
     format!(
-        "mux {key}: self={slf} state={cs} peer={peer} remote={remote} heard={heard}ms channels={ch} session_channels={sess} agent={agent} agent_service={svc} refs={refs} linger={linger} cwnd={cwnd} cuts={cuts} streak_hwm={hwm} holds={holds} forwards={fwd} fwd_channels={fwd_ch} fwd_tx={fwd_tx} fwd_rx={fwd_rx} fwd_retx={fwd_retx}",
+        "mux {key}: self={slf} state={cs} peer={peer} remote={remote} heard={heard}ms channels={ch} session_channels={sess} agent={agent} agent_service={svc} keep={keep} refs={refs} linger={linger} cwnd={cwnd} cuts={cuts} streak_hwm={hwm} holds={holds} forwards={fwd} fwd_channels={fwd_ch} fwd_tx={fwd_tx} fwd_rx={fwd_rx} fwd_retx={fwd_retx}",
         holds = state.holds(),
         fwd = ctx.forwards,
         fwd_ch = ctx.forward_stats.channels,
@@ -896,6 +1064,9 @@ fn status_line(ctx: &MuxStatusCtx, state: &MuxState) -> String {
             .agent_source
             .map_or_else(|| "none".to_string(), |p| p.display().to_string()),
         svc = agent_service(state, ctx.agent_source.is_some()).token(),
+        keep = state
+            .keep_until()
+            .map_or_else(|| "none".to_string(), utc_ms_label),
         refs = state.refs(),
         linger = if state.lingering() { "armed" } else { "off" },
         cwnd = ctx.congestion.0,
@@ -1036,11 +1207,17 @@ fn process_ipc_conn(
                 }
                 verbs.push(MuxSessionVerb::ForwardAdd(frame.payload));
             }
+            MuxTag::Keep => {
+                if !conn.hello_ok {
+                    return false;
+                }
+                verbs.push(MuxSessionVerb::Keep(frame.payload));
+            }
             // Mux → client verbs arriving FROM a peer: ignore, keep the conn.
             MuxTag::HelloAck | MuxTag::StatusReply | MuxTag::RefAck
             | MuxTag::SessionOpenAck | MuxTag::SessionFrame
             | MuxTag::SessionSwitched | MuxTag::ForwardAck
-            | MuxTag::ForwardNotice => {}
+            | MuxTag::ForwardNotice | MuxTag::KeepAck => {}
         }
     }
     open
@@ -1063,8 +1240,8 @@ fn log_ref_change(action: &str, pid: Option<u32>, state: &MuxState) {
 }
 
 /// What this endpoint does with the host's agent requests right now (the
-/// FDR 0014 M1 gate as one value): served only while a session ref is held
-/// AND there is an agent to forward.
+/// FDR 0014 gate as one value): served only while a session ref is held or
+/// a keep lasts, AND there is an agent to forward.
 fn agent_service(state: &MuxState, forwards_agent: bool) -> caps::AgentService {
     if !forwards_agent {
         caps::AgentService::NoAgent
@@ -1080,9 +1257,16 @@ fn agent_service(state: &MuxState, forwards_agent: bool) -> caps::AgentService {
 /// unanswerable from this log.
 fn agent_service_change_line(service: caps::AgentService, state: &MuxState) -> String {
     match service {
+        caps::AgentService::Serving if state.refs() == 0 => format!(
+            "agent service on: kept by `posh agent keep` until {}, with no posh session open",
+            utc_ms_label(state.keep_until().unwrap_or_default())
+        ),
         caps::AgentService::Serving => format!(
-            "agent service on: a posh session to this host is open (refs={})",
-            state.refs()
+            "agent service on: a posh session to this host is open (refs={}){}",
+            state.refs(),
+            state
+                .keep_until()
+                .map_or_else(String::new, |t| format!("; kept until {}", utc_ms_label(t)))
         ),
         caps::AgentService::NoSession => format!(
             "agent service off: no posh session to this host is open (refs=0, holds={}); \
@@ -1093,6 +1277,55 @@ fn agent_service_change_line(service: caps::AgentService, state: &MuxState) -> S
             "agent service off: this endpoint forwards no agent".to_string()
         }
     }
+}
+
+/// `2026-12-28T11:40:00Z` from wall-clock unix ms.
+pub fn utc_ms_label(unix_ms: u64) -> String {
+    crate::remote::agent_status::utc_label(unix_ms / 1000)
+}
+
+/// Applies one `Keep` request (FDR 0014): sets, replaces or ends the keep,
+/// logs it with the asking pid, and returns the ack. A request this
+/// endpoint cannot honour changes nothing.
+fn apply_keep(
+    state: &mut MuxState,
+    request: Option<KeepRequest>,
+    forwards_agent: bool,
+    pid: Option<u32>,
+    now: u64,
+    now_wall: u64,
+) -> KeepAck {
+    let pid = pid.map_or_else(|| "?".to_string(), |p| p.to_string());
+    let Some(KeepRequest { duration_ms }) = request else {
+        return KeepAck::Refused {
+            text: "malformed keep request".into(),
+        };
+    };
+    if duration_ms == 0 {
+        let was_kept = state.end_keep(now);
+        if was_kept {
+            util::log_write("info", &format!("agent keep ended: off was asked (pid={pid})"));
+        }
+        return KeepAck::Ended { was_kept };
+    }
+    if !forwards_agent {
+        return KeepAck::Refused {
+            text: "this endpoint forwards no agent (it was started without one), \
+                   so there is nothing to keep"
+                .into(),
+        };
+    }
+    if duration_ms > MAX_KEEP_MS {
+        return KeepAck::Refused {
+            text: "a keep is at most 7d".into(),
+        };
+    }
+    let until_ms = state.set_keep(duration_ms, now, now_wall);
+    util::log_write(
+        "info",
+        &format!("agent keep set: until {} (asked by pid={pid})", utc_ms_label(until_ms)),
+    );
+    KeepAck::Kept { until_ms }
 }
 
 /// Releases a departing conn's session ref (the auto-unref half of
@@ -2370,7 +2603,37 @@ fn mux_loop(
                             }
                         }
                     }
+                    MuxSessionVerb::Keep(payload) => {
+                        let was = state.serviceable();
+                        let ack = apply_keep(
+                            &mut state,
+                            KeepRequest::decode(&payload),
+                            proxy.is_some(),
+                            conns[i].peer_pid,
+                            now,
+                            util::unix_now_ms(),
+                        );
+                        if was && !state.serviceable() {
+                            agent_mux.queue_records(&close_agent_channels(&mut proxy));
+                        }
+                        let _ = send_mux_frame(&mut conns[i], MuxTag::KeepAck, &ack.encode());
+                    }
                 }
+            }
+        }
+
+        // The keep's time ran out, by either clock (the loop wakes at least
+        // every second, which is the precision promised).
+        if state.keep_due(now, util::unix_now_ms()) {
+            let until = state.keep_until().unwrap_or_default();
+            let was = state.serviceable();
+            state.end_keep(now);
+            util::log_write(
+                "info",
+                &format!("agent keep ended: its time ran out (it was until {})", utc_ms_label(until)),
+            );
+            if was && !state.serviceable() {
+                agent_mux.queue_records(&close_agent_channels(&mut proxy));
             }
         }
 
@@ -3137,6 +3400,134 @@ fn ensure_forwards_conn(
     Ok(ForwardHandle { conn: stream, buf })
 }
 
+// ---------------------------------------------------------------------------
+// The client half of the keep (FDR 0014, posh#273).
+
+/// How long `posh agent keep` waits for the endpoint's `KeepAck`. A daemon
+/// that knows the verb answers in one loop iteration.
+const KEEP_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// What one keep request came to.
+#[derive(Debug, PartialEq, Eq)]
+pub enum KeepOutcome {
+    Answered(KeepAck),
+    /// No endpoint answers for the destination, and none was started (the
+    /// `off` path never starts one).
+    NoEndpoint,
+}
+
+/// `posh agent keep [user@]HOST DURATION|off` on the endpoints already
+/// running for `dest` — every one, whatever its family, port range or §6
+/// variant (an attach with `-4` has its own endpoint, and a keep that
+/// missed it would leave two endpoints contesting `agent/sock`). Each
+/// answers for itself; empty when none runs. `duration_ms` 0 is `off`.
+pub fn keep_running(dest: &str, duration_ms: u64) -> Result<Vec<(String, Result<KeepOutcome>)>> {
+    let dir = mux_dir()?;
+    Ok(live_keys_for_dest(&dir, dest)
+        .into_iter()
+        .map(|key| {
+            let outcome = keep_conn(
+                &dir,
+                &key,
+                None,
+                HELLO_TIMEOUT,
+                KEEP_ACK_TIMEOUT,
+                KeepRequest { duration_ms },
+            );
+            (key, outcome)
+        })
+        .collect())
+}
+
+/// `posh agent keep [user@]HOST DURATION` when no endpoint runs for the
+/// host: start the default one for `req.dest` (as [`ensure_forwards`] does)
+/// and keep agent service on for `duration_ms`. Claims no ref: the keep
+/// outlives this call.
+pub fn keep_new(req: EndpointRequest, duration_ms: u64) -> Result<KeepOutcome> {
+    let EndpointRequest {
+        dest,
+        family,
+        port_range,
+        agent_source,
+        seed,
+    } = req;
+    let (user, host) = split_dest(&dest);
+    let key = dest_key(user, host, family, port_range.as_deref());
+    let dir = mux_dir()?;
+    let mut seed = seed;
+    let mut spawn = |k: &str| {
+        run_daemon(
+            k,
+            EndpointRequest {
+                dest: dest.clone(),
+                family,
+                port_range: port_range.clone(),
+                agent_source: agent_source.clone(),
+                seed: seed.take(),
+            },
+        )
+    };
+    keep_conn(
+        &dir,
+        &key,
+        Some(&mut spawn),
+        HELLO_TIMEOUT,
+        KEEP_ACK_TIMEOUT,
+        KeepRequest { duration_ms },
+    )
+}
+
+/// The spawn action the connect ladders take (standing in for
+/// [`run_daemon`] in tests).
+type SpawnEndpoint<'a> = &'a mut dyn FnMut(&str) -> Result<MuxSpawn>;
+
+/// The seam behind [`keep_running`] and [`keep_new`]: with `spawn` the
+/// endpoint is started when absent (and the §6 variant tried, as for a
+/// ref); without it, `key` itself is asked, and an endpoint not answering
+/// there is [`KeepOutcome::NoEndpoint`].
+fn keep_conn(
+    dir: &Path,
+    key: &str,
+    spawn: Option<SpawnEndpoint<'_>>,
+    hello_timeout: std::time::Duration,
+    ack_timeout: std::time::Duration,
+    request: KeepRequest,
+) -> Result<KeepOutcome> {
+    use std::io::Write;
+    let (mut stream, mut buf, ack) = match spawn {
+        Some(spawn) => connect_matching(dir, key, spawn, hello_timeout)?,
+        None => {
+            let Ok(mut stream) = UnixStream::connect(mux_socket_path_in(dir, key)) else {
+                return Ok(KeepOutcome::NoEndpoint);
+            };
+            let (buf, ack) = hello_handshake(&mut stream, hello_timeout)?;
+            if ack.stamp != MUX_PROTO_STAMP {
+                return Ok(KeepOutcome::Answered(KeepAck::Refused {
+                    text: format!(
+                        "the endpoint {key} speaks {:?}, an older posh (ours: {MUX_PROTO_STAMP}), \
+                         and cannot keep; it exits after its last window to the host closes \
+                         and its POSH_MUX_PERSIST linger",
+                        ack.stamp
+                    ),
+                }));
+            }
+            (stream, buf, ack)
+        }
+    };
+    stream.write_all(&encode_mux_frame(MuxTag::Keep, &request.encode()))?;
+    let frame = await_frame(&mut stream, &mut buf, ack_timeout, MuxTag::KeepAck).map_err(|e| {
+        util::Error::Msg(format!(
+            "the running mux endpoint {} did not answer the keep request ({e}); an endpoint \
+             started by an older posh cannot keep — it exits after its last window to the \
+             host closes and its POSH_MUX_PERSIST linger, then run this again",
+            ack.key
+        ))
+    })?;
+    KeepAck::decode(&frame.payload)
+        .map(KeepOutcome::Answered)
+        .ok_or_else(|| util::Error::from("malformed keep ack"))
+}
+
 /// The cold first connect for a FOREGROUND invocation with no terminal
 /// takeover (the forward setup, which runs before any takeover): when the
 /// endpoint socket for `dest` is not connectable, run its bootstrap ssh here
@@ -3338,6 +3729,35 @@ fn live_endpoint_dests_in(dir: &Path) -> Result<Vec<String>> {
         }
     }
     Ok(dests)
+}
+
+/// The keys of every live endpoint serving `dest` (`[user@]host`), whatever
+/// its family, port range or §6 variant — read from the `.dest` sidecars,
+/// since the slug key is not reversible. The user must match and the host
+/// matches case-folded, as [`dest_key`] folds it.
+fn live_keys_for_dest(dir: &Path, dest: &str) -> Vec<String> {
+    let (user, host) = split_dest(dest);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut keys: Vec<String> = entries
+        .filter_map(|ent| {
+            let name = ent.ok()?.file_name().into_string().ok()?;
+            name.strip_suffix(".sock").map(str::to_string)
+        })
+        .filter(|key| {
+            let sock = mux_socket_path_in(dir, key);
+            let Ok(served) = std::fs::read_to_string(dest_sidecar(&sock)) else {
+                return false;
+            };
+            let (s_user, s_host) = split_dest(served.trim());
+            s_user == user
+                && s_host.eq_ignore_ascii_case(host)
+                && UnixStream::connect(&sock).is_ok()
+        })
+        .collect();
+    keys.sort();
+    keys
 }
 
 /// RFC 0013 §4 tuning lever: per-endpoint bound on a status-socket read. A
@@ -3656,6 +4076,84 @@ mod tests {
         // Unref below zero saturates rather than wrapping.
         st.unref(99);
         assert_eq!(st.refs(), 0);
+    }
+
+    // --- The keep (FDR 0014, posh#273): a serviceable standing connection ---
+
+    #[test]
+    fn a_keep_serves_with_no_ref_and_holds_off_the_linger() {
+        let mut st = MuxState::new(60_000, 0);
+        assert_eq!(st.set_keep(1_000_000, 0, 7), 1_000_007, "the wall-clock end");
+        assert!(st.serviceable(), "a keep serves with no window open");
+        assert!(!st.lingering(), "a keep cancels the orphan/linger clock");
+        assert!(!st.should_exit(u64::MAX), "a kept endpoint never lingers out");
+        assert_eq!(st.keep_until(), Some(1_000_007));
+        // A window that opens and closes under a keep leaves service on.
+        st.add_ref();
+        st.unref(500);
+        assert!(st.serviceable(), "the last ref dropping does not end a keep");
+        assert!(!st.lingering());
+        // Ending it is the unref-to-zero edge when no window is open.
+        assert!(st.end_keep(2_000), "a keep was set");
+        assert!(!st.serviceable());
+        assert_eq!(st.next_deadline(), Some(62_000), "the linger starts when the keep ends");
+        assert!(!st.end_keep(3_000), "nothing left to end");
+    }
+
+    #[test]
+    fn ending_a_keep_with_a_window_open_keeps_service_and_no_linger() {
+        let mut st = MuxState::new(60_000, 0);
+        st.add_ref();
+        st.set_keep(9_000, 0, 0);
+        st.end_keep(100);
+        assert!(st.serviceable(), "the window still serves");
+        assert!(!st.lingering());
+    }
+
+    #[test]
+    fn a_keep_is_due_at_its_end_by_either_clock_and_a_new_keep_replaces_it() {
+        let mut st = MuxState::new(60_000, 0);
+        assert!(!st.keep_due(u64::MAX, u64::MAX), "no keep, nothing due");
+        // Monotonic now 100, wall now 1_000: a 10 s keep.
+        st.set_keep(10_000, 100, 1_000);
+        assert!(!st.keep_due(10_099, 10_999));
+        assert!(st.keep_due(10_099, 11_000), "the wall clock ran on (the host slept)");
+        assert!(st.keep_due(10_100, 0), "the wall clock was stepped back");
+        st.set_keep(5_000, 100, 1_000);
+        assert_eq!(st.keep_until(), Some(6_000), "a shorter keep replaces a longer one");
+        assert!(st.keep_due(5_100, 1_000));
+        st.end_keep(0);
+        assert!(!st.keep_due(u64::MAX, u64::MAX), "an ended keep is not due");
+    }
+
+    #[test]
+    fn keep_durations_need_a_unit_and_stay_within_seven_days() {
+        assert_eq!(parse_keep_duration("90s"), Ok(90_000));
+        assert_eq!(parse_keep_duration("90m"), Ok(5_400_000));
+        assert_eq!(parse_keep_duration("8h"), Ok(28_800_000));
+        assert_eq!(parse_keep_duration("1h30m"), Ok(5_400_000));
+        assert_eq!(parse_keep_duration("7d"), Ok(604_800_000));
+        for bad in ["", "90", "h", "8x", "1h30", "0m", "-1h", "8d", "800h", "1.5h"] {
+            assert!(parse_keep_duration(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert_eq!(DEFAULT_KEEP_MS, 28_800_000, "the operator's default: 8h");
+    }
+
+    #[test]
+    fn keep_request_and_ack_round_trip() {
+        let req = KeepRequest { duration_ms: 28_800_000 };
+        assert_eq!(KeepRequest::decode(&req.encode()), Some(req));
+        assert_eq!(KeepRequest::decode(&[1, 2, 3]), None, "short payload");
+        for ack in [
+            KeepAck::Kept { until_ms: 1_798_000_000_000 },
+            KeepAck::Ended { was_kept: true },
+            KeepAck::Ended { was_kept: false },
+            KeepAck::Refused { text: "this endpoint forwards no agent".into() },
+        ] {
+            assert_eq!(KeepAck::decode(&ack.encode()), Some(ack.clone()), "{ack:?}");
+        }
+        assert_eq!(KeepAck::decode(&[]), None);
+        assert_eq!(KeepAck::decode(&[9]), None, "unknown kind");
     }
 
     // --- The mux IPC protocol (M1 Task 3.2): codecs + conn lifecycle ---
@@ -4349,6 +4847,143 @@ mod tests {
         std::fs::remove_dir_all(&remote_base).ok();
     }
 
+    /// posh#273, the operator's ruling 2 end to end: `posh agent keep`
+    /// serves the host's agent with no window ever open, a keep whose time
+    /// runs out turns service off, a new keep turns it back on, `off` ends
+    /// it, and only then does the endpoint linger and exit — after which
+    /// `off` finds no endpoint. Real `mux_loop` and real `agent_only_loop`
+    /// over loopback UDP, driven through the client seam the verb uses.
+    #[test]
+    fn agent_keep_serves_with_no_window_until_its_time_runs_out_or_off() {
+        use crate::remote::agent_status::{observe, verdict, Probe, Verdict};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let local_base = temp_base();
+        let remote_base = temp_base();
+        let agent_sock = local_base.join("fake-agent.sock");
+
+        let agent_listener = UnixListener::bind(&agent_sock).unwrap();
+        agent_listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let agent_thread = {
+            let stop = stop.clone();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    match agent_listener.accept() {
+                        Ok((mut s, _)) => {
+                            s.set_nonblocking(false).unwrap();
+                            let mut req = [0u8; 5];
+                            if s.read_exact(&mut req).is_ok() && req[4] == 11 {
+                                let _ = s.write_all(&[0, 0, 0, 5, 12, 0, 0, 0, 0]);
+                            }
+                        }
+                        Err(_) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                    }
+                }
+            })
+        };
+
+        let key = crate::remote::crypto::Key::random();
+        let (server_conn, port) =
+            Connection::server((63850, 63859), &key, Family::Inet).unwrap();
+        let endpoint =
+            crate::remote::agent::AgentEndpoint::new_mux(&remote_base, "laptop").unwrap();
+        let remote = std::thread::spawn(move || {
+            crate::remote::server::agent_only_loop(server_conn, endpoint, 4_000)
+        });
+
+        let sock_path = mux_socket_path_in(&local_base, "dest");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        let conn = Connection::client(addr, &key).unwrap();
+        let daemon = {
+            let agent_sock = agent_sock.clone();
+            std::thread::spawn(move || {
+                mux_loop(
+                    listener,
+                    conn,
+                    Some(&agent_sock),
+                    6_000, // linger: room to re-keep after the time runs out, under load
+                    "dest",
+                    &mut || panic!("this test never reconnects"),
+                    WireLiveness::default(),
+                )
+            })
+        };
+
+        let keep = |duration_ms: u64| {
+            keep_conn(
+                &local_base,
+                "dest",
+                None,
+                std::time::Duration::from_secs(8),
+                std::time::Duration::from_secs(8),
+                KeepRequest { duration_ms },
+            )
+            .expect("the endpoint answers the keep")
+        };
+        let status = || {
+            let mut s = std::os::unix::net::UnixStream::connect(&sock_path).unwrap();
+            s.set_read_timeout(Some(std::time::Duration::from_secs(8))).unwrap();
+            let hello = MuxHello { pid: std::process::id(), stamp: MUX_PROTO_STAMP.to_string() };
+            s.write_all(&encode_mux_frame(MuxTag::Hello, &hello.encode())).unwrap();
+            let _ = read_client_frame(&mut s);
+            s.write_all(&encode_mux_frame(MuxTag::Status, b"")).unwrap();
+            String::from_utf8(read_client_frame(&mut s).payload).unwrap()
+        };
+        let wait_for = |what: &str, want: &dyn Fn(&Verdict) -> bool| {
+            let deadline = util::now_ms() + 10_000;
+            loop {
+                let obs = observe(&remote_base, None);
+                let v = verdict(&obs);
+                if want(&v) {
+                    return obs;
+                }
+                assert!(util::now_ms() < deadline, "{what}: last verdict {v:?} from {obs:?}");
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        };
+
+        // Kept, no window ever opened: the host's agent works.
+        let before = util::unix_now_ms();
+        let KeepOutcome::Answered(KeepAck::Kept { until_ms }) = keep(3_600_000) else {
+            panic!("an hour's keep is set")
+        };
+        assert!(until_ms >= before + 3_600_000, "the end is wall-clock now + duration");
+        let kept = wait_for("kept", &|v| matches!(v, Verdict::Working { .. }));
+        assert_eq!(kept.probe, Probe::Keys(0));
+        let line = status();
+        assert!(line.contains(" refs=0 ") && line.contains(" agent_service=on "), "{line}");
+        assert!(!line.contains(" keep=none "), "the keep shows on the status line: {line}");
+
+        // A short keep replaces it; when its time runs out service goes off.
+        assert!(matches!(keep(1_500), KeepOutcome::Answered(KeepAck::Kept { .. })));
+        let ran_out = wait_for("time ran out", &|v| *v == Verdict::NoSession { ended: false });
+        assert_eq!(ran_out.probe, Probe::Refused);
+        assert!(status().contains(" keep=none "));
+
+        // Kept again inside the linger: back on. Then off: service off.
+        assert!(matches!(keep(3_600_000), KeepOutcome::Answered(KeepAck::Kept { .. })));
+        wait_for("kept again", &|v| matches!(v, Verdict::Working { .. }));
+        assert_eq!(keep(0), KeepOutcome::Answered(KeepAck::Ended { was_kept: true }));
+        wait_for("off", &|v| *v == Verdict::NoSession { ended: false });
+        assert_eq!(keep(0), KeepOutcome::Answered(KeepAck::Ended { was_kept: false }));
+
+        // With no keep and no window the endpoint lingers and exits; `off`
+        // then finds nothing, and starts nothing.
+        daemon.join().expect("the endpoint exits after the linger once the keep is off");
+        assert_eq!(keep(0), KeepOutcome::NoEndpoint);
+        remote.join().expect("the remote exits on peer silence");
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = agent_thread.join();
+        std::fs::remove_dir_all(&local_base).ok();
+        std::fs::remove_dir_all(&remote_base).ok();
+    }
+
     #[test]
     fn linger_env_parses_seconds_with_default() {
         // POSH_MUX_PERSIST is seconds (the POSH_SERVER_*_TMOUT / ssh
@@ -4565,6 +5200,40 @@ mod tests {
         std::fs::write(dest_sidecar(&mux_socket_path_in(&dir, "dead")), "dead.example").unwrap();
         assert_eq!(live_endpoint_dests_in(&dir).unwrap(), vec!["me@box.example".to_string()]);
         daemon.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// posh#273 review: a keep reaches the endpoint an attach with `-4`
+    /// started (key `box-4`), not only the default key, and never a dead
+    /// socket or another host whose slug merely starts the same way.
+    #[test]
+    fn a_keep_finds_every_live_endpoint_for_the_host_by_its_dest() {
+        let dir = temp_base();
+        let (four, _s4) = start_inprocess_daemon(&dir, "box-4", 2_500, (63860, 63869));
+        let (other, _s2) = start_inprocess_daemon(&dir, "box-2", 2_500, (63870, 63879));
+        std::fs::write(dest_sidecar(&mux_socket_path_in(&dir, "box-4")), "box\n").unwrap();
+        std::fs::write(dest_sidecar(&mux_socket_path_in(&dir, "box-2")), "box-2\n").unwrap();
+        drop(UnixListener::bind(mux_socket_path_in(&dir, "box")).unwrap());
+        std::fs::write(dest_sidecar(&mux_socket_path_in(&dir, "box")), "box").unwrap();
+
+        assert_eq!(live_keys_for_dest(&dir, "BOX"), vec!["box-4".to_string()]);
+        assert!(live_keys_for_dest(&dir, "me@box").is_empty(), "the user must match");
+
+        let keep = |duration_ms| {
+            keep_conn(
+                &dir,
+                "box-4",
+                None,
+                std::time::Duration::from_secs(8),
+                std::time::Duration::from_secs(8),
+                KeepRequest { duration_ms },
+            )
+            .unwrap()
+        };
+        assert!(matches!(keep(3_600_000), KeepOutcome::Answered(KeepAck::Kept { .. })));
+        assert_eq!(keep(0), KeepOutcome::Answered(KeepAck::Ended { was_kept: true }));
+        four.join().unwrap();
+        other.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -5412,10 +6081,11 @@ mod tests {
     /// `MUX_PROTO_STAMP` bump": a build that does not know a tag SKIPS it
     /// and keeps parsing. Tag 11 is `SessionSwitched` in THIS build; a build
     /// that predates it saw `from_u8(11) == None` and took exactly the skip
-    /// path tag 15 takes here, so adding the verb is additive rather than a
+    /// path tag 17 takes here, so adding the verb is additive rather than a
     /// generation change. Pinned for the tag itself rather than inherited
     /// from the generic unknown-tag test. The FDR 0023 forward verbs (12 to
-    /// 14) were added the same way and rest on the same contract; what a
+    /// 14) and the FDR 0014 keep verbs (15, 16) were added the same way and
+    /// rest on the same contract; what a
     /// client then sees from a daemon that skips `ForwardAdd` is pinned by
     /// `forward_e2e::an_endpoint_too_old_to_forward_is_named_not_waited_on`.
     #[test]
@@ -5424,7 +6094,9 @@ mod tests {
         assert_eq!(MuxTag::from_u8(12), Some(MuxTag::ForwardAdd));
         assert_eq!(MuxTag::from_u8(13), Some(MuxTag::ForwardAck));
         assert_eq!(MuxTag::from_u8(14), Some(MuxTag::ForwardNotice));
-        assert_eq!(MuxTag::from_u8(15), None, "the next tag is still unassigned");
+        assert_eq!(MuxTag::from_u8(15), Some(MuxTag::Keep));
+        assert_eq!(MuxTag::from_u8(16), Some(MuxTag::KeepAck));
+        assert_eq!(MuxTag::from_u8(17), None, "the next tag is still unassigned");
         let mut buf = MuxFrameBuffer::default();
         buf.feed(&encode_mux_frame(
             MuxTag::SessionFrame,
@@ -5433,7 +6105,7 @@ mod tests {
         // A SessionSwitched frame between two frames a predating build DOES
         // know: it skips the middle one and parses both neighbours.
         buf.feed(&encode_mux_frame(MuxTag::SessionSwitched, b"default/y"));
-        buf.feed(&[15, 2, 0, 0, 0, 1, 2]); // an unassigned tag
+        buf.feed(&[17, 2, 0, 0, 0, 1, 2]); // an unassigned tag
         buf.feed(&encode_mux_frame(
             MuxTag::SessionFrame,
             &encode_session_frame(7, b"after"),

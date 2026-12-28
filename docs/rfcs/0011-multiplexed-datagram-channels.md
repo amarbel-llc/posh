@@ -298,7 +298,9 @@ The payload of an `agent` channel instruction is:
   whose associated sessions ride adjacent connections, as in the mux design's
   M1 shape; or an explicitly opt-in standing connection); until one is
   specified there, the session-channel-bound behaviour is the only conforming
-  one.
+  one. FDR 0014 has specified both: the M1 session-ref policy, and the
+  operator's keep (`posh agent keep`, 2026-12-28), a named opt-in that
+  always has an end.
 
 Consequences (informative): agent data is now fragmented like any other payload
 rather than chunked into 247-byte capability entries (`AGENT_DATA_MAX`), which
@@ -556,8 +558,8 @@ mechanism is best designed against whatever handshake replaces it.
   connection with no open `session` channel MUST NOT service agent channels —
   the §5 serviceability bound — so exposure never exceeds the union of session
   lifetimes. A standing (session-less) connection is expressible only as the
-  explicit opt-in FDR 0014 may later define; an implementation MUST NOT default
-  to one.
+  explicit opt-in FDR 0014 defines (the timed `posh agent keep`, since
+  2026-12-28); an implementation MUST NOT default to one.
 - **Malformed payloads are corruption, not attack surface**, since the peer is
   authenticated — but they MUST cause the instruction to be discarded, never a
   panic or an over-read. This restates the RFC 0001 §3 and RFC 0008 rule for the

@@ -2231,8 +2231,136 @@ fn cmd_agent(args: &[String]) -> Result<()> {
             }
             Ok(())
         }
-        _ => Err(Error::from("usage: posh agent status")),
+        Some("keep") => cmd_agent_keep(&args[1..]),
+        _ => Err(Error::from(
+            "usage: posh agent status | posh agent keep [user@]host [DURATION|off]",
+        )),
     }
+}
+
+const KEEP_USAGE: &str = "usage: posh agent keep [user@]host [DURATION|off]  (DURATION: 90m, 8h, 1h30m; default 8h)";
+
+/// What `posh agent keep` was asked to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeepWhat {
+    /// Keep for this many ms from now.
+    For(u64),
+    Off,
+}
+
+/// The arguments after `agent keep`: a host (as `-N` reads one), then a
+/// duration, `off`, or nothing (8h).
+fn parse_keep_args(args: &[String]) -> Result<(String, KeepWhat)> {
+    let (target, what) = match args {
+        [target] => (target, KeepWhat::For(remote::mux::DEFAULT_KEEP_MS)),
+        [target, off] if off == "off" => (target, KeepWhat::Off),
+        [target, duration] => (
+            target,
+            KeepWhat::For(remote::mux::parse_keep_duration(duration).map_err(Error::Msg)?),
+        ),
+        _ => return Err(Error::from(KEEP_USAGE)),
+    };
+    let dest = match target::Target::parse(target) {
+        target::Target::Host { user, host } => ph_dest(user.as_deref(), &host),
+        // A bare word is a host, as it is to ssh; `:` and the like are not.
+        target::Target::LocalSession { name } if !name.is_empty() && !name.contains(':') => name,
+        _ => {
+            return Err(Error::Msg(format!(
+                "agent keep takes a host, not a session\n{KEEP_USAGE}"
+            )))
+        }
+    };
+    Ok((dest, what))
+}
+
+/// `posh agent keep` (FDR 0014, posh#273): keep agent service on for a host
+/// with no window open, until a time, or end that now. A cold endpoint's
+/// bootstrap ssh runs here in the foreground, so its prompts are answered.
+fn cmd_agent_keep(args: &[String]) -> Result<()> {
+    use remote::mux::{KeepAck, KeepOutcome};
+    let (dest, what) = parse_keep_args(args)?;
+    if !remote::mux::mux_selected() {
+        return Err(Error::from(
+            "the keep is a state of the mux endpoint, which POSH_MUX=0 turns off; nothing is kept",
+        ));
+    }
+    let duration_ms = match what {
+        KeepWhat::For(ms) => ms,
+        KeepWhat::Off => 0,
+    };
+    // Every endpoint already running for the host answers for itself (an
+    // attach with -4 has its own); one is started only when none runs.
+    let mut outcomes: Vec<(String, Result<KeepOutcome>)> =
+        remote::mux::keep_running(&dest, duration_ms)?;
+    if outcomes.is_empty() && what != KeepWhat::Off {
+        // Refuse before any ssh prompt when there is no agent to keep.
+        let Some(agent_source) = resolve_agent_source(&remote::agent::ForwardFlag::Unset) else {
+            return Err(Error::Msg(format!(
+                "there is no agent here to keep ($SSH_AUTH_SOCK unset, or $POSH_FORWARD_AGENT \
+                 off); nothing is kept on {dest}"
+            )));
+        };
+        let seed = remote::mux::seed_cold_endpoint_foreground(&dest, Family::Auto, None)?;
+        let outcome = remote::mux::keep_new(
+            remote::mux::EndpointRequest {
+                dest: dest.clone(),
+                family: Family::Auto,
+                port_range: None,
+                agent_source: Some(agent_source),
+                seed,
+            },
+            duration_ms,
+        );
+        outcomes.push((dest.clone(), outcome));
+    }
+    if outcomes.is_empty() {
+        println!("posh: nothing is kept on {dest}");
+        return Ok(());
+    }
+    let several = outcomes.len() > 1;
+    let mut failed = false;
+    for (key, outcome) in outcomes {
+        let on = if several { format!("{dest} (endpoint {key})") } else { dest.clone() };
+        match (what, outcome) {
+            (KeepWhat::For(ms), Ok(KeepOutcome::Answered(KeepAck::Kept { until_ms }))) => println!(
+                "posh: the agent is kept on {on} until {} ({}); end it with: posh agent keep {dest} off",
+                remote::mux::utc_ms_label(until_ms),
+                keep_duration_label(ms)
+            ),
+            (KeepWhat::Off, Ok(KeepOutcome::Answered(KeepAck::Ended { was_kept: true }))) => println!(
+                "posh: the keep on {on} has ended; the agent is served there only while a window is open"
+            ),
+            (KeepWhat::Off, Ok(KeepOutcome::Answered(KeepAck::Ended { was_kept: false })))
+            | (_, Ok(KeepOutcome::NoEndpoint)) => println!("posh: nothing is kept on {on}"),
+            (_, Ok(KeepOutcome::Answered(KeepAck::Refused { text }))) => {
+                eprintln!("posh: {text}; nothing is kept on {on}");
+                failed = true;
+            }
+            (_, Ok(KeepOutcome::Answered(other))) => {
+                eprintln!("posh: the endpoint for {on} answered {other:?}, which this posh did not ask for");
+                failed = true;
+            }
+            (_, Err(e)) => {
+                eprintln!("posh: {e}");
+                failed = true;
+            }
+        }
+    }
+    if failed {
+        return Err(Error::Msg(format!("agent keep on {dest} did not fully succeed (see above)")));
+    }
+    Ok(())
+}
+
+/// `5400000` → `1h30m`: a keep duration as the user would type it.
+fn keep_duration_label(ms: u64) -> String {
+    let secs = ms / 1000;
+    let parts = [(secs / 86_400, 'd'), (secs % 86_400 / 3_600, 'h'), (secs % 3_600 / 60, 'm'), (secs % 60, 's')];
+    parts
+        .iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, u)| format!("{n}{u}"))
+        .collect()
 }
 
 /// Whether a mux-session attach error means the channel was never
@@ -2442,10 +2570,18 @@ SESSION COMMANDS (local persistence)
         Run on a host a client forwards its agent to: one line saying
         whether the forwarded agent works here now and, if not, why —
         no posh session to this host open on the client (the agent is
-        served only while one is), the link to the client lost, another
-        endpoint holding agent/sock, no endpoint at all, or SSH_AUTH_SOCK
-        pointing at something that fails while posh's agent works — with
-        the time a request was last served. Exit status 1 unless it works.
+        served only while one is, or an agent keep lasts), the link to
+        the client lost, another endpoint holding agent/sock, no
+        endpoint at all, or SSH_AUTH_SOCK pointing at something that
+        fails while posh's agent works — with the time a request was
+        last served. Exit status 1 unless it works.
+
+    agent keep [user@]host [DURATION|off]
+        Run on the client: keep your agent served on host with no window
+        open, for DURATION (90m, 8h, 1h30m; default 8h, at most 7d), so
+        work left running there can still sign. Prints when it ends; mux
+        ls shows it (KEEP). Again replaces the end; off ends it now. It
+        ends with the endpoint, and nothing restores it.
 
 REMOTE COMMANDS (roaming over encrypted UDP)
     server [new] [-p PORT[:PORT2]] [-4|-6] [-- command...]
@@ -2576,6 +2712,39 @@ mod tests {
                 .to_string();
             assert!(e.starts_with("usage: posh -N -L"), "{e}");
         }
+    }
+
+    /// posh#273: `posh agent keep` reads a host, then a duration (8h when
+    /// absent) or `off`, and refuses anything else by name before it
+    /// touches an endpoint.
+    #[test]
+    fn agent_keep_reads_a_host_and_a_duration_or_off() {
+        let args = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<String>>();
+        assert_eq!(
+            parse_keep_args(&args(&["box"])).unwrap(),
+            ("box".to_string(), KeepWhat::For(28_800_000))
+        );
+        assert_eq!(
+            parse_keep_args(&args(&["me@box", "90m"])).unwrap(),
+            ("me@box".to_string(), KeepWhat::For(5_400_000))
+        );
+        assert_eq!(
+            parse_keep_args(&args(&["box", "off"])).unwrap(),
+            ("box".to_string(), KeepWhat::Off)
+        );
+        for session_target in ["box:dev", ":dev", ":"] {
+            let e = parse_keep_args(&args(&[session_target])).unwrap_err().to_string();
+            assert!(e.contains("takes a host, not a session"), "{session_target}: {e}");
+        }
+        let e = parse_keep_args(&args(&["box", "90"])).unwrap_err().to_string();
+        assert!(e.contains("not a keep duration"), "{e}");
+        for rest in [args(&[]), args(&["box", "8h", "extra"])] {
+            let e = parse_keep_args(&rest).unwrap_err().to_string();
+            assert!(e.starts_with("usage: posh agent keep"), "{e}");
+        }
+        assert_eq!(keep_duration_label(28_800_000), "8h");
+        assert_eq!(keep_duration_label(5_400_000), "1h30m");
+        assert_eq!(keep_duration_label(90_061_000), "1d1h1m1s");
     }
 
     /// posh#154: `POSH_RELAY` takes the shared off spellings (it used to honour
@@ -3376,6 +3545,7 @@ mod tests {
             "--ephemeral",
             "mux ls",
             "agent status",
+            "agent keep",
         ] {
             assert!(HELP.contains(needle), "help missing {needle}");
         }
