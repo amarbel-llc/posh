@@ -444,6 +444,9 @@ fn a_forward_survives_the_client_changing_address_mid_connection() {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => got.extend_from_slice(&buf[..n]),
+            // A signal to the test process (any handler installed without
+            // SA_RESTART) interrupts a blocking read; that is not the roam.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => panic!("the download broke across the roam: {e}"),
         }
         if !roamed && got.len() >= CHUNKS * CHUNK / 4 {
