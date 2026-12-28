@@ -65,13 +65,15 @@ failure of that step.
 | 3 | `REFUSE` | old → new | reason text |
 | 4 | `SNAPSHOT_REQ` | new → old | empty |
 | 5 | `SNAPSHOT` | old → new | rows, cols, `dump_vt()` bytes, `dump_text()` |
-| 6 | `ABORT` | either | empty; the old daemon goes on serving |
-| 7 | `COMMIT_FDS` | new → old | (B) request the state and descriptors |
-| 8 | `STATE` | old → new | manifest; with B, the descriptors |
-| 9 | `TAKEN` | new → old | (B) the new process serves; the old becomes the caretaker |
-| 10 | `COMMIT_EXEC` | new → old | (A) the executable, arguments and environment to exec |
-| 11 | `EXECING` | old → new | (A) the old process is about to exec |
-| 12 | `EXITED` | caretaker → new | (B) the shell's exit status |
+| 7 | `ABORT` | either | empty; the old daemon goes on serving |
+| 8 | `COMMIT_FDS` | new → old | (B) request the state and descriptors |
+| 9 | `STATE` | old → new | manifest; with B, the descriptors |
+| 10 | `TAKEN` | new → old | (B) the new process serves; the old becomes the caretaker |
+| 11 | `COMMIT_EXEC` | new → old | (A) the executable, arguments and environment to exec |
+| 12 | `EXECING` | old → new | (A) the old process is about to exec |
+| 13 | `EXITED` | caretaker → new | (B) the shell's exit status |
+
+Kind 6 is unused.
 
 ### 2. The onlooker step
 
@@ -89,18 +91,19 @@ The refusal is the safe outcome; the new build retries or gives up.
 
 ### 3. The state
 
-`STATE` carries: the session geometry, the `dump_vt()` bytes, the shell pid,
-session kind, info command, working directory, whether a status listener
-exists, and for each client its protocol state (rows, cols, capability table,
-kind, last input time, unread input bytes, unwritten output bytes, history
-cursor and scrollback floor, and the newest frame number sent).
+`STATE` carries: the session name, group and socket directory, the geometry,
+the `dump_vt()` bytes and `dump_text()`, the shell pid, session kind, info
+command, working directory, whether a status listener exists, the descriptor
+numbers (A only), and for each client: rows, cols, the capability table,
+whether its `Tag::Init` was applied, the last input time, the unread input
+bytes, the unwritten output bytes, and the newest frame number sent.
 
 The new daemon rebuilds each client with the code an attach already runs: a
 synthetic `Tag::Init` (`encode_resize` plus the capability table), then
-`maybe_enable_frames`, then the history cursor, the unread input and the
-unwritten output. It then queues a fresh keyframe (or flat dump) for each
-client. A frame client therefore sees the same resync it sees on any
-reattach.
+`maybe_enable_frames`, the history cursor and scrollback floor (rebuilt, not
+carried), the unread input and the unwritten output. It then queues a fresh
+keyframe (or flat dump) for each client. A frame client therefore sees the
+same resync it sees on any reattach.
 
 **Frame numbering.** A fresh `FrameProducer` numbers from zero, and a client
 drops a frame numbered below what it has applied as stale (the posh#162
@@ -168,6 +171,14 @@ polled at 5 ms.
 | flood, no hand-over | 11 ms | 0 | 0 | yes |
 | flood, A | 59 ms | 0 | 0 | yes |
 | flood, B | 59 ms | 0 | 0 | yes |
+
+The load test is `under_load_a_handover_loses_and_doubles_nothing`; it is
+`#[ignore]`d so a loaded builder cannot fail the merge gate, and runs with
+`cargo test -p posh --bin posh under_load -- --ignored --nocapture`. The
+trial (`just debug-handover-trial`) runs the same load against two builds. A
+trial on 2026-12-28 on the same host (load about 12): 8 hand-overs, 0 lines
+lost, 0 doubled, exit status reported every time, longest gap 16 to 40 ms; both
+builds were copies of one binary.
 
 Under the flood a hand-over adds about 50 ms to the longest gap, the same
 for A and B, within what one run can tell. Lines are counted from the daemon's

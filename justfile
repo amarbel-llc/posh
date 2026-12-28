@@ -435,7 +435,7 @@ debug-cargo *ARGS:
 # alternately, and prints one `TRIAL VERDICT: PASS|FAIL` line. NEW and OLD are
 # two builds' test binaries (OLD defaults to NEW): build each with `cargo test
 # -p posh --bin posh --no-run` and copy the printed executable. It starts
-# nothing that asks for a PIN or a touch. Run it only on the deputy's word;
+# nothing that asks for a PIN or a touch. Run it only on the operator's word;
 # it is a few seconds of light load per session, no more.
 #
 # run the hand-over trial between two builds of the prototype
@@ -450,7 +450,7 @@ debug-handover-trial new old="" sessions="4":
     echo "host: $(hostname)  load: $(cut -d' ' -f1-3 /proc/loadavg)  mem available kB: $(awk '/MemAvailable/{print $2}' /proc/meminfo)"
     POSH_HP_OLD_BIN="$old" POSH_HP_TRIAL_SESSIONS='{{ sessions }}' \
       '{{ new }}' --exact session::daemon::handover::tests::trial --ignored --nocapture --test-threads=1 2>&1 \
-      | grep -E 'TRIAL|panicked|^---'
+      | grep -E -A12 'TRIAL|panicked|^---'
     exit "${PIPESTATUS[0]}"
 
 # Drive the `real_binary_*` palette round-trips (RFC 0005 views, FDR 0016
