@@ -92,6 +92,23 @@ endpoints; the gaps are the *triggers*:
 
 ### Phase 2 — session-daemon handoff: sync-as-client, then a cutover kernel
 
+> **Correction (2026-12-28, posh#276, RFC 0019).** A prototype (RFC 0019)
+> changes three things below. (1) **Order:** the sender side in the old
+> build comes FIRST, dormant, ahead of `posh upgrade` and ahead of any
+> client-side work: nothing can be upgraded until a build that has it is
+> running, so it is the step that starts the clock. (2) **No observer
+> client:** posh has no observer flag, and a frame-capable successor would
+> vote in the kitty-keyboard query policy, show in client counts and sit in
+> smallest-wins sizing, and frames carry no pre-attach scrollback. The
+> prototype's successor therefore reads `dump_vt()` over a separate control
+> socket and replays it (RFC 0019 §2) instead of attaching as a client;
+> `dump_vt()` does not carry a half-parsed escape, so the commit refuses
+> while one is open. (3) **The parentage choice is made:** exec in place
+> (way A, RFC 0019 Decision). The gate on FDR 0011 below is not what
+> blocked the prototype: relay and mux channels already reach the daemon
+> through its unix socket, so the prototype ran against the daemon as it is.
+> The rest of this section is kept as written for the record.
+
 **Sequencing decision (2026-08-25): FDR 0011 lands first.** The unification
 makes the daemon own the screen and reduces `posh-server` to a thin,
 disposable relay — no second PTY, no second model. Once Architecture A is
@@ -222,6 +239,10 @@ before the `posh upgrade` surface that drives it.
 ## More Information
 
 - **posh#164** — the originating design issue this record promotes.
+- **RFC 0019** (`docs/rfcs/0019-session-daemon-handover.md`) — the
+  prototype of the hand-over (exec in place or caretaker), its protocol, its
+  measurements, and the way chosen.
+- **posh#276** — the prototype work that produced RFC 0019.
 - **posh#161 / posh#162** — the mux instrumentation and reconnect this
   builds on; #162 is the re-establish seam Phase 1 generalizes.
 - **posh#212** — the superseded mux daemon is never drained, and the
