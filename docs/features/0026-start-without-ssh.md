@@ -100,7 +100,7 @@ shape.
 | piggy's minted keys (RFC 0014) | **yes, where it runs** | A leaf key that lives only in the holder's memory and is not exportable. What matters as much is where the holder's **intermediate** key lives, since it issues leaves with no card; piggy-ca(1) says a holder restart loses its keys, which suggests memory only, but that is to be confirmed by piggy (below). |
 | piggy's signed acts (RFC 0013/0016) | **yes, for revocation** | A withdrawal act names an intermediate or leaf by digest. piggy says where verifiers obtain revocations "is the consumers' concern": this record names a place (§3). |
 | markl-id (every key, signature and digest names its algorithm) | **yes** | On the wire in a compact binary form (§6). |
-| Noise (IK, NK) | **B takes the shape; Design N takes the protocol** | One round trip, the initiator knows the responder's static key, the initiator's identity is encrypted. Noise defines only Curve25519 and Curve448 for DH, so with P-384 for the exchange posh would be inventing a suite (B uses HPKE instead). With X25519 for the exchange and the P-384 card chain as the identity, standard Noise IK works as it is, the leaf signing the client's X25519 key (as libp2p does): Design N. |
+| Noise (IK, NK) | **B takes the shape; Design N takes the protocol** | One round trip, the initiator knows the responder's static key, the initiator's identity is encrypted. The Noise specification defines only Curve25519 and Curve448 for DH; the Noise project's working document "MLKEM for Noise" adds P-384 and ML-KEM, but no library posh uses implements P-384 (see Design N). With X25519, or with P-384 through a small fork of `snow`, and the P-384 card chain as the identity, Noise IK works unmodified, the leaf signing the client's static key (as libp2p does): Design N. |
 | HPKE (RFC 9180) | **yes, as the building block of Design B** | A reviewed, standard "encrypt to a static public key" with named, replaceable KEM, KDF and AEAD identifiers, including DHKEM(P-384) and post-quantum KEMs. |
 | WireGuard | **the ideas, not the software** | One round trip; a timestamp that must grow per peer, against replay (TAI64N); `mac1` keyed by the responder's public key, so a stranger gets silence; a cookie reply under load. The software is not reused: it is Curve25519 only, works at the IP layer and needs root. |
 | QUIC with TLS 1.3 (RFC 9000/9001), DTLS 1.3 | **Design Q** | Reviewed and complete, with mutual X.509 certificates. Costs more round trips and datagrams (measured below). |
@@ -466,7 +466,7 @@ L -> C : HANDSHAKE_DONE; stream: { port, key }
   exchange. Its post-quantum hybrid uses X25519, which may conflict with the
   card root's P-384-only rule (below).
 
-## Design N: standard Noise, X25519 for the exchange, the card chain as the identity
+## Design N: standard Noise IK, the card chain as the identity
 
 Added after circus/proud-hickory/ronald pointed out, before the operator
 ruled, that §1 had dismissed Noise for the wrong reason. Identity and key
@@ -559,23 +559,16 @@ C -> L : posh UDP transport (unchanged)
   the replay rules. The security review still has to look at both, and at the
   KCI rule above; whether that review is smaller than B's is a judgement, not
   a measurement.
-- **What it costs:**
-  - The host's static key is **X25519**, and the host leaf must bind it. An
+- **What it costs, with `snow` as it is (X25519):**
+  - The host's static key is X25519, and the host leaf must bind it. An
     X.509 certificate for an X25519 key under a P-384 CA is standard
-    (RFC 8410, key usage `keyAgreement`), so this is a question of policy,
-    not of format: whether the card root may certify a non-P-384 key at all
-    is part of the operator's question.
-  - The client's static and ephemeral keys are X25519, so the key exchange
-    is X25519, not P-384. Ruling r-4106b7 (2026-12-07) agrees to the hybrid
-    X25519MLKEM768 for certificates and TLS; papi's rule that new keys be
-    P-384 only covers, as far as this record can tell, the card's own keys.
-    Which holds for a transport's exchange is not settled; see the
-    operator's question.
-  - **Post-quantum:** Noise has hybrid extensions (the `hfs` modifier, and
-    KEM-based Noise designs), but none is part of the published specification
-    yet and `snow`'s support is behind a feature flag. B's post-quantum step
-    (a hybrid HPKE KEM, RFC 9180 suites) is more settled today. Either way the
-    first message grows to two datagrams.
+    (RFC 8410, key usage `keyAgreement`), so that is policy, not format.
+  - The client's static and ephemeral keys are X25519. Ruling r-4106b7
+    (2026-12-07) agrees to X25519 only inside the hybrid X25519MLKEM768.
+  - **The operator's return removes both costs:** with P-384 added to `snow`
+    in a small fork, every key of N is P-384 (next section).
+  - **Post-quantum:** not in `snow`; done with the standard `psk` modifier
+    and ML-KEM (next section).
 - **Does it break?** The second reader's findings 1 to 14 apply to N exactly
   as to B (roles, durable replay state, fixed-length first message,
   pre-authentication parsing, the ssh race), and their answers carry over. A
@@ -584,6 +577,146 @@ C -> L : posh UDP transport (unchanged)
   proposed, see "A third reading, of Design N" and "A fourth reading". The
   IK version itself has not had an adversarial reading yet; it is owed before
   `experimental`.
+
+### Noise on P-384, and post-quantum (the operator's return, 2026-12-29)
+
+The operator sent the question back (ruling r-c7b546, 2026-12-29 15:11 UTC),
+in his words: "check to see if Noise has a version that supports P-384, this
+may have come out (and see if it supports PQC). we can consider forking noise
+and adding that support ourselves. let's also examine if we could possibly
+use XMPP as a bootstrap protocol". What was found, read on 2026-12-29:
+
+| question | answer | how it was checked |
+|---|---|---|
+| question | answer | where it was read (2026-12-29) |
+|---|---|---|
+| does the Noise specification define P-384? | **not the specification itself:** revision 34 (the current one on noiseprotocol.org) names only 25519 and 448 as DH functions, and states the requirement on any DH function generically (§4.1: the Gap-DH problem must be unsolvable) | https://noiseprotocol.org/noise.html §4.1, §12 |
+| **has a version with P-384 come out?** | **yes, as a working document, not a revision of the specification:** "MLKEM for Noise" (`NoiseMLKEM.md`) in the Noise project's own repository `noiseprotocol/noise_update` names **"P384" and "P521" as Noise DH functions**: RFC 6090 x-coordinate only, 48 and 66 bytes, invalid keys abort the handshake. The repository has 19 commits and no release; the document's dates could not be read today (GitHub's API timed out) | https://github.com/noiseprotocol/noise_update/blob/main/NoiseMLKEM.md |
+| **does it support post-quantum?** | **yes, in the same document:** an `mlkem` modifier that replaces DH tokens with KEM tokens (`ekem`, `skem`), for ML-KEM-768 or ML-KEM-1024 (FIPS 203), alone or as a hybrid with a DH function written after it, e.g. `MLKEM768+P384`. IK becomes `IKnoss+mlkem` (`-> e, skem, s` then `<- ekem, skem`). Its acknowledgements name post-quantum WireGuard and PQNoise | the same document |
+| does a Noise library implement P-384? | **not `snow`.** Its current version (0.10.3, main branch) has 25519 and 448, and P-256 and **P-521** behind the features `use-p256` and `use-p521`; its P-521 code cites `NoiseMLKEM.md` for the encoding. **P-384 is missing** | `snow` `src/params/mod.rs`, `src/resolvers/default.rs`, `Cargo.toml` |
+| does `snow` implement the `mlkem` modifier? | **no.** Its handshake modifiers are `psk` and `fallback` only; there is no KEM token | `snow` `src/params/patterns.rs` |
+| does `snow`'s DH plug in? | **yes, at the resolver:** `CryptoResolver::resolve_dh` returns a boxed `Dh` (the trait each curve implements). But the curve is chosen by name through a closed enum `DHChoice`, so a new curve needs a change to `snow`, not only a resolver outside it | `snow` `src/resolvers/default.rs`, `src/params/mod.rs` |
+
+**A fork of `snow` for P-384 is small, and at a stable edge.** `snow`'s P-521
+support (the closest neighbour, same document, same encoding rules) is a
+struct with `Dh` implemented over the RustCrypto `p521` crate, about 90 lines,
+a known-answer test and an invalid-key test of about 70 lines, a `DHChoice`
+variant, one line in its parser and a cargo feature. P-384 is the same with
+the `p384` crate and 48 bytes (an estimate from reading the P-521 code, not a
+count of a written patch). The handshake code does not change. It follows a
+published Noise name and encoding, so it is the kind of patch upstream may
+take; whether it would is not known. The protocol name is
+`Noise_IK_P384_AESGCM_SHA512`.
+
+**What the fork does to "a studied protocol".** The pattern, its tokens and
+its key schedule are unchanged; only the group changes. The specification
+asks the same of every DH function (Gap-DH hard, invalid keys handled), and
+the Noise project's own working document now names P-384 as one. Whether
+published analyses of Noise patterns cover P-384 specifically was not
+checked; the review of step 1 should say.
+
+With P-384, **Design N needs no X25519 anywhere**: the host's and the
+client's static keys and both ephemeral keys are P-384, the P-384-only rule
+holds, and the host leaf binds a P-384 key like every other leaf. The rest of
+Design N (IK, the signed-key statement, the KCI rule) is unchanged. A P-384
+key is 48 bytes in this encoding, so msg1 is about 1010 B before padding: one
+datagram.
+
+**Post-quantum: two ways, measured below.**
+
+- **The Noise project's own way, `IKnoss+mlkem` with `MLKEM768+P384`.**
+  Standard in that working document, but not implemented in `snow`, and
+  large: the hybrid keys are 1232 B and the ciphertexts 1136 B, so msg1 is
+  about 4.5 kB (four datagrams) and msg2 about 2.4 kB (three). Every one of
+  the seven must arrive. Its static keys are KEM keys, so the client's
+  authentication becomes implicit (the host encapsulates to the client's
+  static key in msg2) and the signed-key statement binds a KEM key.
+- **A pre-shared key from ML-KEM, `IKpsk2`.** Noise's standard `psk`
+  modifier mixes a 32-byte key into the handshake, and `snow` implements it.
+  WireGuard's handshake is `Noise_IKpsk2_25519_ChaChaPoly_BLAKE2s`, and its
+  protocol page offers the pre-shared key "for, say, post-quantum
+  resistance" (https://www.wireguard.com/protocol/, read 2026-12-29). The same
+  page makes the responder wait for the initiator's first transport packet
+  before using the keys: the rule Design N already sets against KCI.
+  posh can feed it a post-quantum secret in the same round trip:
+
+1. The host also has an ML-KEM-768 key pair; its public key (1184 B) is in
+   the host's enrollment record beside its host leaf.
+2. The client encapsulates to it: a ciphertext (1088 B) and a 32-byte
+   secret. The ciphertext travels with msg1; the secret becomes the PSK.
+3. The host decapsulates, sets the same PSK, and writes msg2. `psk2` mixes it
+   before msg2's payload is encrypted, so the port, the key and every
+   transport key depend on the post-quantum secret.
+
+  This uses `snow`'s ordinary API (`set_psk` may be called between
+  messages). It protects confidentiality against "record now, decrypt
+  later"; authentication stays classical (P-384), which a future quantum
+  computer cannot use against a handshake already finished. msg1 grows to two
+  datagrams and msg2 stays one (`2x1150,1x200`). It is posh's own use of a
+  standard modifier, not a pattern the Noise project has named, so the review
+  must look at it.
+
+## Design C: the first message through chat (XMPP)
+
+The operator asked to examine XMPP as the bootstrap (r-c7b546), which brings
+it into scope; the groomed text had it as a comparison only. The best shape
+found carries **Design N's own two messages inside chat messages**: the same
+Noise IK msg1 and msg2, sealed end to end with the card chain, so the chat
+servers relay bytes they can neither read nor forge.
+
+```plantuml
+@startuml
+title Design C: the start request through an XMPP server that both sides are already connected to
+participant "posh endpoint\n(client machine)" as C
+participant "chat server" as X
+participant "host agent\n(connected to chat)" as H
+participant "posh server agent" as S
+note over C, H: both keep a TCP (TLS) connection to the chat server open;\nthe client's leg is the bad link, the host's is assumed good
+C -> X : message stanza to the host agent's address:\nthe same signed request as B or N (leaf, statement, timestamp, request),\nencrypted end to end to the host's key
+X -> H : relayed
+H -> S : spawn
+H -> X : reply: { port, key }, encrypted to the client
+X -> C : relayed
+C -> S : posh UDP transport (unchanged)
+@enduml
+```
+
+- **Round trips on a connection already open:** one, on the client's link
+  (the stanza up, the reply down), plus the chat server's hop to the host and
+  back, which is on the host's link, assumed good. No TCP or TLS start, no
+  XMPP login.
+- **Who must be trusted:** the chat servers only for delivery and for
+  metadata (they see which account asks which host's agent, and when). They
+  cannot log in or read the key: msg1 and msg2 are Noise IK messages sealed
+  with the card chain, exactly as over UDP, and the host checks them the same
+  way. A chat account alone grants nothing; the chat login is not part of the
+  trust.
+- **A client with no chat connection** (after a roam, a sleep, a reboot) must
+  make one first: TCP, TLS, the XMPP stream and its login, several round
+  trips, measured below as the cold case. Or it sends the same msg1 over UDP
+  to the listener, where the host runs one (the replay rules make sending
+  the same msg1 both ways harmless).
+- **What it gives:** the host needs **no listening port for the bootstrap**:
+  its agent dials out to the chat server, so a host behind a firewall that
+  allows outbound TCP can still be started. (The posh session itself still
+  needs the host's UDP port to be reachable, as today; so this helps only
+  where that port is reachable but a listener is not wanted, or together with
+  a later NAT traversal.) There is no stranger-facing listener at all, so §5
+  mostly disappears.
+- **What it costs:**
+  - Both legs are TCP, and the client's leg is the bad link. Over a chat
+    connection that is **already up**, one request and reply is one TCP round
+    trip, with TCP's resends; measured below.
+  - When the chat connection is **not** up (after a roam, a sleep, a
+    reboot), it must be made again: TCP, TLS, the XMPP stream and
+    authentication, about five round trips before the request, which is the
+    same kind of cost as ssh's. Measured below, modelled as a new TCP
+    connection and five round trips.
+  - An agent on every host, connected to chat, that can start posh: that is
+    not posh's code. It belongs to the chat and host repositories (troupe),
+    and posh would only send the request and read the reply.
+  - The chat server becomes part of every start: if it is down, starts fall
+    back to the UDP listener or ssh.
 
 ## Measurements of the model
 
@@ -596,8 +729,9 @@ each design's flights and resends the client's flight whole every second
 until the host's answer is complete. 30 trials per row. The join column is
 the handshake alone, up to the moment the client holds the port and key.
 
-Measured 2026-12-29, 30 trials per row, rate 50 kbit, no failure in any row
-(the model gives up after 60 s; Q at 2 s / 50 % after 120 s).
+Measured 2026-12-29, 30 trials per row unless the row says otherwise, rate
+50 kbit; no failure in any datagram row (the model gives up after 60 s; Q
+and the `mlkem` row at 2 s / 50 % after 120 s).
 
 | design (flights) | 500 ms / 10 % | 1 s / 30 % | 2 s / 50 % |
 |---|---|---|---|
@@ -606,7 +740,11 @@ Measured 2026-12-29, 30 trials per row, rate 50 kbit, no failure in any row
 | B, INIT sent twice (`dup` 2) | — | — | median 3.2 s, p90 5.4 s, max 7.4 s |
 | B under load, with the cookie (`1x1000,1x80,1x1000,1x300`) | — | median 4.5 s, p90 6.5 s | — |
 | B, post-quantum hybrid (`2x1150,2x1150`) | median 1.7 s, p90 2.3 s | median 2.8 s, p90 4.6 s | median 6.5 s, p90 9.7 s |
+| N post-quantum with `IKpsk2` and ML-KEM-768 (`2x1150,1x200`) | median 0.9 s, p90 1.9 s | median 2.2 s, p90 3.5 s, max 7.4 s | median 5.5 s, p90 8.4 s, max 16.8 s |
+| N post-quantum with the Noise project's `IKnoss+mlkem`, `MLKEM768+P384` (`4x1150,3x800`), resent every 3 s | median 2.5 s, p90 4.5 s, max 7.3 s | median 7.4 s, p90 10.7 s, max 13.7 s | median 5.9 s, p90 8.5 s, max 15.0 s (resent every 1 s) |
 | Q, QUIC-shaped (`1x1200,3x1100,2x1000,1x100`) | median 2.4 s, p90 3.4 s | median 5.9 s, p90 9.7 s | median 11.9 s, p90 16.0 s, max 28.1 s |
+| C, chat already connected: one TCP round trip of 1200 B and 600 B (`tcp:1:1200:600`) | median 0.8 s, p90 1.9 s | median 1.3 s, p90 6.8 s, max 15.5 s | median 7.2 s, p90 37.5 s, max 57.9 s |
+| C, chat connection made again: a new TCP connection and five round trips (`tcp:5:500:1500:cold`) | median 6.2 s, p90 9.2 s | median 24.2 s, max 102.8 s (11 trials, the run stopped early) | none within 120 s, 3 of 3 trials (the run stopped early) |
 | ssh's leg today (ADR 0010) | 10.5 s | 29.8 s | does not finish |
 
 **The join, estimated.** The handshake only replaces the ssh leg; posh's own
@@ -630,6 +768,26 @@ since both recipes shape the link the same way.
 - **Both designs remove the failure.** At 2 s / 50 % ssh never connects; every
   trial of every modelled design finished. That alone is the operator's
   problem solved, whichever design is chosen.
+- **C is good only while the chat connection is up, and only on the milder
+  links.** Over a connection already open, one TCP round trip is as fast as B
+  at the median (0.8 s, 1.3 s), but TCP's doubling resend timer gives it a
+  long tail: at 2 s / 50 % the median is 7.2 s and one start in ten takes
+  over 37 s, against B's 3.3 s and 11.4 s. When the connection must be made
+  again it costs about what ssh costs (medians of 6.2 s and 24.2 s against
+  ssh's 10.5 s and 29.8 s, and no join within 120 s at 2 s / 50 %, where ssh
+  does not finish either), because it is the same
+  kind of exchange: several TCP round trips. The model leaves out the
+  chat server's own hop to the host (assumed good) and XMPP's framing; it
+  models the reconnection as five round trips, an estimate for TLS 1.3, the
+  XMPP stream and SASL authentication, not a measurement of a real server.
+- **Post-quantum costs little with `IKpsk2`, much with `mlkem`.** The PSK
+  way adds one datagram to msg1 and stays close to N. The `mlkem` way's seven
+  datagrams of 4.5 kB and 2.4 kB fill a 50 kbit link: resent whole every
+  second, at 500 ms and 1 s they kept the link full, five trials joined and
+  then none did (those runs were stopped and repeated with a 3 s resend; the
+  row shows the repeat). So the `mlkem` way needs paced resends of only the
+  missing datagrams, and is still three times N's median at 1 s / 30 %. The
+  2 s / 50 % row, at a 1 s resend, is not comparable with its neighbours.
 - **B and N are the same on the link.** Both are one datagram each way, and
   every datagram is well under the link's MTU; the 2 s / 50 % medians (3.3 s
   and 4.2 s) differ by less than one resend, which is run-to-run variance at
@@ -704,7 +862,9 @@ since both recipes shape the link the same way.
 3. The endpoint: if enrolled and holding a leaf, the handshake instead of the
    ssh bootstrap, with ssh raced as §8 says.
 
-The same three parts make Design N's step 1, with Noise IK (the `snow` crate)
+The same three parts make Design N's step 1, with Noise IK on P-384 (a fork
+of the `snow` crate that adds a `P384` resolver; the fork is step 1's first
+task, with the test vectors of the existing curves as its pattern)
 in place of HPKE, and one rule more: no shell starts and no session is
 attached before the client's first transport packet (§ Design N, KCI).
 
@@ -732,18 +892,18 @@ security review.
 
 ## Comparison
 
-| | A: ssh, rarely (ADR 0010) | B: posh handshake | N: Noise IK + card identity | Q: QUIC + mutual TLS |
-|---|---|---|---|---|
-| ssh needed | first join after a reboot | enrollment only | enrollment only | enrollment only |
-| card needed per join | ssh's own rules | no (holder, weekly tap) | no (holder, weekly tap) | no (holder, weekly tap) |
-| round trips to the key | ssh's: many, over TCP | 1 | 1 | 2 |
-| datagrams that must all arrive | — | 1 each way | 1 each way | 1, then 3, then 2, then 1 |
-| key exchange | ssh's | P-384 | X25519 | X25519 (hybrid with ML-KEM in the libraries) |
-| reviewed construction | yes (ssh) | standard parts, posh's composition: needs review | a published pattern through its library's normal API, plus libp2p's signed-key statement: needs review; first message open to KCI by a thief of that host's key | yes |
-| new dependencies | none | P-384, HPKE, X.509 parsing | `snow`, P-384 signatures, X.509 parsing | quinn, rustls, a crypto provider |
-| posh owns authentication | no | yes | yes | yes (with a reviewed protocol) |
-| post-quantum later | ssh's | hybrid HPKE suite: 2 datagrams each way | Noise hybrid extensions, not yet in the specification | in the libraries |
-| a stranger sees | sshd's banner | silence | silence | a QUIC endpoint |
+| | A: ssh, rarely (ADR 0010) | B: posh handshake | N: Noise IK + card identity | Q: QUIC + mutual TLS | C: through chat (XMPP) |
+|---|---|---|---|---|---|
+| ssh needed | first join after a reboot | enrollment only | enrollment only | enrollment only | enrollment only |
+| card needed per join | ssh's own rules | no (holder, weekly tap) | no (holder, weekly tap) | no (holder, weekly tap) | no (holder, weekly tap) |
+| round trips to the key | ssh's: many, over TCP | 1 | 1 | 2 | 1 over TCP if chat is up; about 6 if not |
+| datagrams that must all arrive | — | 1 each way | 1 each way | 1, then 3, then 2, then 1 | — (TCP) |
+| key exchange | ssh's | P-384 | P-384 in a fork of `snow` (X25519 without it) | X25519 (hybrid with ML-KEM in the libraries) | as B or N, end to end inside the chat message |
+| reviewed construction | yes (ssh) | standard parts, posh's composition: needs review | a published pattern through its library's normal API, plus libp2p's signed-key statement: needs review; first message open to KCI by a thief of that host's key | yes | as B or N, plus the chat path |
+| new dependencies | none | P-384, HPKE, X.509 parsing | a `snow` fork, P-384 signatures, X.509 parsing | quinn, rustls, a crypto provider | an XMPP client in the endpoint; an agent on every host (not posh's) |
+| posh owns authentication | no | yes | yes | yes (with a reviewed protocol) | yes |
+| post-quantum later | ssh's | hybrid HPKE suite: 2 datagrams each way | `IKpsk2` with ML-KEM-768: msg1 becomes 2 datagrams | in the libraries | as B or N |
+| a stranger sees | sshd's banner | silence | silence | a QUIC endpoint | nothing: the host does not listen for the start |
 
 ## What other repositories must provide
 
@@ -762,32 +922,35 @@ them.
 
 ## Questions for the operator
 
-1. **May the key exchange use X25519?** This comes first, because it decides
-   whether posh must invent anything. With X25519, Design N (standard Noise)
-   is open; without it, Design B (P-384 through HPKE) is the one-round-trip
-   design. The card root's P-384-only rule (papi RFC 0001, amendment 36) and
-   ruling r-4106b7 (2026-12-07, the hybrid X25519MLKEM768 for certificates
-   and TLS) do not say which holds for a transport's exchange, nor whether a
-   host leaf may bind an X25519 key.
-2. **Which design:** N (if X25519 is allowed), B, Q, or neither for now
-   (ADR 0010's option A first, and decide after measuring how often a join is
-   still cold).
-3. **Whether to build the chosen design's first step** now (testable with test
-   keys; real use waits for piggy and papi), or after option A is measured.
+After the operator's return (r-c7b546) the X25519 question is no longer in
+the way: Noise can run on P-384 in a small fork of `snow`.
 
-**Recommendation (2026-12-29, after the fourth reading):** Design N (Noise
-IK), its first step now, if the operator allows X25519 on its own for key
-exchange. It is as fast as B, runs a studied handshake through its library's
-normal API (checked in `snow`'s source), and leaves posh to write only the
-signed-key statement and the replay rules. Its one weakness against B, a
-first message that a thief of that host's key can forge, is made harmless by
-starting nothing before the client's first transport packet. If the operator
-does not allow X25519 on its own, Design B.
-
-4. **Intermediate lifetime:** seven days (a thief of a running laptop keeps
+1. **Which design:** N on P-384 (Noise IK in a fork of `snow` that adds
+   P-384), B, Q, C (through chat), or neither for now (ADR 0010's option A
+   first).
+2. **May posh carry that fork** (a third NIST curve beside the two `snow`
+   already has, offered upstream)? Or, instead, allow X25519 on its own and
+   use `snow` unchanged?
+3. **Whether to build the chosen design's first step** now (testable with
+   test keys; real use waits for piggy and papi), or after option A is
+   measured.
+4. **Post-quantum now or later, and which way:** `IKpsk2` with ML-KEM-768
+   (msg1 two datagrams, close to N's times) or the Noise project's
+   `IKnoss+mlkem` (seven datagrams, about three times N's median at
+   1 s / 30 %); in step 1 or after it.
+5. **Intermediate lifetime:** seven days (a thief of a running laptop keeps
    access up to a week, unless revoked) or one day (a card tap a day).
-5. **Default listening:** all interfaces, silent without `mac1`; or only
+6. **Default listening:** all interfaces, silent without `mac1`; or only
    interfaces the operator names per host.
+
+**Recommendation (2026-12-29, after the operator's return):** Design N on
+P-384, its first step now, post-quantum (`IKpsk2`) as step 2. It keeps
+P-384 only, uses a studied handshake through its library's ordinary API,
+follows the curve encoding the Noise project's own working document gives
+P-384, and the fork is one `Dh` implementation of the shape `snow` already
+has for P-521. B stays the fallback if the fork turns out larger than that.
+C carries the same two messages and is worth building second, for hosts that
+must not listen, not first, because its cold path costs what ssh costs.
 
 ## Second reading
 
@@ -874,3 +1037,15 @@ hybrid).
   RFC 0016 (signed acts), RFC 0014 (minted keys), piggy-piv-slots(7).
 - RFC 9180 (HPKE), the Noise Protocol Framework (IK), WireGuard (Donenfeld,
   NDSS 2017), RFC 9000 and RFC 9001 (QUIC), RFC 9147 (DTLS 1.3).
+- Read on 2026-12-29 for the operator's return:
+  - The Noise Protocol Framework, revision 34: https://noiseprotocol.org/noise.html
+  - "MLKEM for Noise", the Noise project's working document (no release;
+    its dates were not read): https://github.com/noiseprotocol/noise_update/blob/main/NoiseMLKEM.md
+  - `snow` (Rust), main branch, version 0.10.3: https://github.com/mcginty/snow
+    (`src/params/mod.rs`, `src/params/patterns.rs`, `src/resolvers/default.rs`,
+    `src/handshakestate.rs`, `Cargo.toml`)
+  - libp2p's Noise specification: https://github.com/libp2p/specs/blob/master/noise/README.md
+  - WireGuard's protocol page: https://www.wireguard.com/protocol/
+- Not read, so not relied on: PQNoise (the paper), Rosenpass, and the Noise
+  "hybrid forward secrecy" extension. The record names them only as
+  background.
