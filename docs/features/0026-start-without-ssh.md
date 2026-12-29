@@ -738,6 +738,13 @@ them.
    still cold).
 3. **Whether to build the chosen design's first step** now (testable with test
    keys; real use waits for piggy and papi), or after option A is measured.
+**Recommendation (2026-12-29, after the third reading):** Design B, its first
+step now. N is as fast, but it needs an exception to the P-384-only rule and
+has an unchecked fit with its library (third reading, finding 2), which could
+send posh back to writing its own state machine. B needs neither. Choose N
+instead only if the operator wants X25519 allowed for key exchange anyway;
+then check `snow` first.
+
 4. **Intermediate lifetime:** seven days (a thief of a running laptop keeps
    access up to a week, unless revoked) or one day (a card tap a day).
 5. **Default listening:** all interfaces, silent without `mac1`; or only
