@@ -93,13 +93,15 @@ Cold join, ssh leg against the rest (from the run's own timeline):
    falls back to a per-invocation ssh without that bound, which starts the
    whole handshake again from zero (2 s rows).
 3. **A viewer exit floods a slow link (filed as posh#283).** After the
-   viewer leaves, the local mux endpoint sends 103-byte datagrams at about
-   the 20 ms send interval for as long as measured (whole 30 and 60 s
-   windows at 500 ms RTT; a 5 s burst at 100 ms; none at 0 ms). On a
-   50 kbit/s link that is 170 to 400 kB/min, the link full, and netem's
-   queue full: the remote got the channel CLOSE 28 s late. Anything that
-   follows on the link, a rejoin included, waits behind it. This is likely
-   part of what posh#250 reports as "joining is slow".
+   viewer leaves, the local mux endpoint sends a burst of 103-byte
+   datagrams that grows with the round trip: 242 at 100 ms, about 1 370
+   (140 kB) at 500 ms, all within 5 s, none at 0 ms, and about 14 500
+   offered in 30 s at 500 ms / 10 % loss, where a lost reply keeps it
+   going. On a 50 kbit/s link the loss-free burst alone takes about 23 s
+   to drain, so the `gone` column is the link full for the whole window,
+   and the remote got the channel CLOSE 28 s late. Anything that follows
+   on the link, a rejoin included, waits behind it. This is likely part of
+   what posh#250 reports as "joining is slow".
 4. **The first full frame can wait 15 s after the session opens** (1 s /
    30 % row): the session was confirmed at 1.0 s and the client then held
    only empty frames for 15 s. Not root-caused here; it matches the
