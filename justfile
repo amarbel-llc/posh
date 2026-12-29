@@ -1256,6 +1256,60 @@ explore-lossy-link rtt_ms="1000" loss_pct="30" rate_kbit="50" ssh="real" runs="1
       REAL_SSHD="$real_sshd" OUTER_UID="$(id -u)" OUTER_GID="$(id -g)" \
       unshare --user --map-root-user --net --pid --fork --mount-proc bash "$T/inner.sh"
 
+# Time the FDR 0026 handshake MODEL (posh#281) on the same emulated link as
+# explore-lossy-link: a private user+net+pid namespace, netem only on its own
+# lo (refused unless `ip -o link` shows lo alone), `delay rtt_ms/2`,
+# `loss loss_pct%`, `rate rate_kbit` on one shared queue. The model
+# (scripts/explore-handshake-model.rs, std-only, built here with rustc into the
+# temp dir, never shipped) carries no cryptography: `flights` lists the
+# handshake's flights as COUNTxBYTES, alternating client and server, and the
+# client resends its current flight whole every resend_ms (`dup` copies of each
+# datagram, 20 ms apart) until the server's answer is complete. The designs of
+# FDR 0026 as flights:
+#   B, one round trip:          1x1000,1x300
+#   B, under load (cookie):     1x1000,1x80,1x1000,1x300
+#   B, first contact:           1x1200,2x1100,1x1000,1x300
+#   B, post-quantum hybrid:     2x1150,2x1150
+#   Q, QUIC-shaped mutual TLS:  1x1200,3x1100,2x1000,1x100
+# Each trial prints `TRIAL n ms=<join|none> sent=<n>`; the last line, RESULT,
+# gives the median, the 90th percentile and the failures over `trials`. The
+# ssh rows to compare with are in ADR 0010.
+#
+# time the no-ssh handshake model on an emulated lossy link (posh#281)
+[group("explore")]
+explore-handshake-model rtt_ms="1000" loss_pct="30" rate_kbit="50" flights="1x1000,1x300" trials="40" dup="1" resend_ms="1000" give_up_ms="60000":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    root="{{ justfile_directory() }}"
+    T="$(mktemp -d /tmp/posh-hsmodel.XXXXXX)"
+    trap 'rm -rf "$T"' EXIT
+    rustc -O --edition 2021 -o "$T/hsmodel" "$root/scripts/explore-handshake-model.rs" || exit 1
+    cat >"$T/inner.sh" <<'INNER'
+    set -uo pipefail
+    ip link set lo up
+    links="$(ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
+    if [ "$links" != "lo " ]; then echo "refusing: not an isolated netns (links: $links)"; exit 1; fi
+    half=$((RTT / 2)); args=()
+    [ "$half" -gt 0 ] && args+=(delay "${half}ms")
+    [ "$LOSS" != 0 ] && args+=(loss "${LOSS}%")
+    [ "$RATE" != 0 ] && args+=(rate "${RATE}kbit")
+    tc qdisc add dev lo root netem "${args[@]}" || { echo "netem unavailable"; exit 2; }
+    echo "qdisc: $(tc qdisc show dev lo)"
+    "$HS/hsmodel" server 4433 "$FLIGHTS" 2>"$HS/server.log" &
+    sleep 0.3
+    "$HS/hsmodel" client 127.0.0.1:4433 "$FLIGHTS" "$DUP" "$RESEND" "$GIVEUP" "$TRIALS" | tee "$HS/trials.txt"
+    tail -n 1 "$HS/server.log" | sed 's/^/  /'
+    awk -v rtt="$RTT" -v loss="$LOSS" -v rate="$RATE" -v fl="$FLIGHTS" -v dup="$DUP" -v rs="$RESEND" '
+      { split($3, a, "="); split($4, b, "="); s += b[2]; n++; if (a[2] == "none") f++; else v[++k] = a[2] + 0 }
+      END { asort(v); med = k ? v[int((k + 1) / 2)] : "none"; p90 = k ? v[int(k * 0.9 + 0.999)] : "none"
+            printf "RESULT rtt_ms=%s loss_pct=%s rate_kbit=%s flights=%s dup=%s resend_ms=%s trials=%d median_ms=%s p90_ms=%s max_ms=%s failed=%d mean_sent=%.1f\n",
+              rtt, loss, rate, fl, dup, rs, n, med, p90, (k ? v[k] : "none"), f, s / n }' "$HS/trials.txt"
+    INNER
+    echo ">> rtt={{ rtt_ms }}ms loss={{ loss_pct }}% rate={{ rate_kbit }}kbit flights={{ flights }} dup={{ dup }} resend={{ resend_ms }}ms trials={{ trials }}"
+    env HS="$T" RTT='{{ rtt_ms }}' LOSS='{{ loss_pct }}' RATE='{{ rate_kbit }}' FLIGHTS='{{ flights }}' DUP='{{ dup }}' \
+      RESEND='{{ resend_ms }}' GIVEUP='{{ give_up_ms }}' TRIALS='{{ trials }}' \
+      unshare --user --map-root-user --net --pid --fork --mount-proc bash "$T/inner.sh"
+
 # Print the OpenSSH ssh_config(5) paragraphs that POSH_SSH_SHARE relies on
 # (ControlMaster, ControlPath, ControlPersist, ServerAliveInterval,
 # ServerAliveCountMax), from the man output of the ssh on PATH. Use when

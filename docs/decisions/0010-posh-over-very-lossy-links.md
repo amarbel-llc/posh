@@ -187,6 +187,14 @@ unauthenticated packets so it cannot be used for amplification, and a
 security review. posh then owns authentication, which today it
 deliberately does not.
 
+*Worked out in FDR 0026 (posh#281, 2026-12-29):* trust comes from the
+operator's card through papi's signed root and piggy's short-lived session
+leaves, not an allow list kept by posh; the host's key is certified under the
+same root, not pinned. A timing model of the handshake on this ADR's link
+joins in 0.7 s, 2.2 s and 3.3 s (median) at 500 ms / 10 %, 1 s / 30 % and
+2 s / 50 %, where the ssh leg takes 10.5 s, 29.8 s and does not finish; a
+QUIC-shaped design takes 2.4 s, 5.9 s and 11.9 s. Not built.
+
 **C. Send the first message through a chat server (large, mostly not
 posh's).** The client asks the host's agent over XMPP (#281) to start
 `posh-server`; the reply carries the port and the key, encrypted to the
