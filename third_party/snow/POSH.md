@@ -54,6 +54,11 @@ when upstream releases one.
 
 ### What the copy does not do
 
+- **Clippy.** posh's gate runs clippy with `--workspace --exclude snow`
+  (`flake.nix`, the clippy linter): upstream's own pedantic lint config fails
+  under `-D warnings` on its tests (checked 2026-12-29), and upstream lints
+  with its own pinned toolchain. snow's tests still run in the gate.
+
 - **Feature unification.** As a workspace member, snow is also built with
   its default features (25519, ChaChaPoly, BLAKE2), and cargo unifies them
   into posh's build. "P-384 only" is then held by the protocol name posh

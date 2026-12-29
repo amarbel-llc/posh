@@ -62,10 +62,10 @@ fn ik_handshake_over_p384_completes_and_carries_data() -> TestResult {
     let read = initiator.read_message(&msg[..len], &mut out)?;
     assert_eq!(&out[..read], b"msg2 payload", "msg2 payload");
 
-    let mut initiator = initiator.into_transport_mode()?;
-    let mut responder = responder.into_transport_mode()?;
-    let len = initiator.write_message(b"hack the planet", &mut msg)?;
-    let read = responder.read_message(&msg[..len], &mut out)?;
+    let mut initiator_transport = initiator.into_transport_mode()?;
+    let mut responder_transport = responder.into_transport_mode()?;
+    let len = initiator_transport.write_message(b"hack the planet", &mut msg)?;
+    let read = responder_transport.read_message(&msg[..len], &mut out)?;
     assert_eq!(&out[..read], b"hack the planet", "transport message");
     Ok(())
 }

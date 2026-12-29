@@ -1051,8 +1051,9 @@ posh/kind-pine read the P-384 change to `snow` (commits `1ac439ac`,
 `e8599d01`, `f9c4d632`) on 2026-12-29, without running it:
 
 1. **The gate's clippy covers upstream code** now that `snow` is a workspace
-   member, with its pedantic lints made errors by `-D warnings`. Checked by
-   one clippy run before the merge; the answer is recorded in posh#286.
+   member, with its pedantic lints made errors by `-D warnings`. One run of
+   `clippy -p snow` confirmed it (upstream's own tests fail), so the gate's
+   clippy now runs `--workspace --exclude snow`; `snow`'s tests still run.
 2. **Build closure:** `snow`'s dev and build dependencies and its test
    vectors enter the lock and the hermetic build, and its tests run in every
    gate (at opt-level 0: its own test profile is ignored in a member).

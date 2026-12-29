@@ -400,7 +400,17 @@
               # `cargo clippy --fix`. The toolchain (cargo/clippy/rustc/gcc)
               # defaults to `pkgs` (igloo), the same nixpkgs the .#posh build's
               # rustc comes from, so there is no clippy-version findings delta.
-              { linters.clippy.enable = true; }
+              {
+                linters.clippy.enable = true;
+                # posh#286: third_party/snow is upstream code (a workspace member
+                # so its tests run in the gate); its own pedantic clippy config
+                # fails under -D warnings, and upstream lints it with its own
+                # pinned toolchain. posh's code stays under clippy.
+                linters.clippy.extra-args = [
+                  "--exclude"
+                  "snow"
+                ];
+              }
             ];
             package = conformistPkg;
             projectRootFile = "flake.nix";
