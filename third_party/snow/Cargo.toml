@@ -78,6 +78,7 @@ std = [
     "blake2?/alloc",
     "blake3?/std",
     "p256?/std",
+    "p384?/std",
     "sha2?/alloc",
 ]
 use-aes-gcm = [
@@ -106,6 +107,10 @@ use-getrandom = [
 ]
 use-p256 = [
     "p256",
+    "default-resolver",
+]
+use-p384 = [
+    "p384",
     "default-resolver",
 ]
 use-pqcrypto-kyber1024 = [
@@ -145,6 +150,10 @@ path = "tests/general.rs"
 name = "vectors"
 path = "tests/vectors.rs"
 
+[[test]]
+name = "p384"
+path = "tests/p384.rs"
+
 [dependencies.aes-gcm]
 version = "0.11.1"
 features = ["aes"]
@@ -176,6 +185,12 @@ version = "0.4"
 optional = true
 
 [dependencies.p256]
+version = "0.14"
+features = ["ecdh"]
+optional = true
+default-features = false
+
+[dependencies.p384]
 version = "0.14"
 features = ["ecdh"]
 optional = true

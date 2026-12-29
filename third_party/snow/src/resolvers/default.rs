@@ -90,9 +90,15 @@ impl CryptoResolver for DefaultResolver {
         match *choice {
             #[cfg(feature = "use-curve25519")]
             DHChoice::Curve25519 => Some(Box::<Dh25519>::default()),
+            // posh: without `use-curve25519` (posh builds P-384 only), 25519
+            // resolves to nothing, as 448 always does.
+            #[cfg(not(feature = "use-curve25519"))]
+            DHChoice::Curve25519 => None,
             DHChoice::Curve448 => None,
             #[cfg(feature = "p256")]
             DHChoice::P256 => Some(Box::<P256>::default()),
+            #[cfg(feature = "p384")]
+            DHChoice::P384 => Some(Box::<P384>::default()),
         }
     }
 
@@ -148,6 +154,29 @@ struct Dh25519 {
 struct P256 {
     privkey: [u8; 32],
     pubkey: Sec1Point,
+}
+
+/// Wraps p384. Added by posh.
+///
+/// Public keys and DH outputs use the RFC 6090 x-coordinate-only
+/// representation (48-byte big-endian), as specified for "P384" by the
+/// [Noise MLKEM extension](https://github.com/noiseprotocol/noise_update/blob/main/NoiseMLKEM.md),
+/// and as snow's own (not yet released) P-521 support does.
+#[cfg(feature = "p384")]
+struct P384 {
+    privkey: [u8; P384_LEN],
+    pubkey: [u8; P384_LEN],
+}
+
+/// Length of a P-384 scalar, field element, x-coordinate public key and DH output.
+#[cfg(feature = "p384")]
+const P384_LEN: usize = 48;
+
+#[cfg(feature = "p384")]
+impl Default for P384 {
+    fn default() -> Self {
+        Self { privkey: [0_u8; P384_LEN], pubkey: [0_u8; P384_LEN] }
+    }
 }
 
 /// Wraps `aes-gcm`'s AES256-GCM implementation.
@@ -325,6 +354,92 @@ impl Dh for P256 {
         let public_key: p256::elliptic_curve::PublicKey<p256::NistP256> =
             p256::PublicKey::from_sec1_bytes(pubkey).or(Err(Error::Dh))?;
         let dh_output = p256::ecdh::diffie_hellman(secret_key_scalar, public_key.as_affine());
+        copy_slices!(dh_output.raw_secret_bytes(), out);
+        Ok(())
+    }
+}
+
+#[cfg(feature = "p384")]
+impl P384 {
+    fn derive_pubkey(&mut self) {
+        use p384::elliptic_curve::point::AffineCoordinates;
+
+        let secret_key = p384::SecretKey::from_bytes(&self.privkey.into()).unwrap();
+        let public_key = secret_key.public_key();
+        copy_slices!(public_key.as_affine().x(), self.pubkey);
+    }
+
+    /// Decode a compact x-coordinate-only public key suitable for ECDH,
+    /// as described in the [`noise_update`](https://github.com/noiseprotocol/noise_update)
+    /// document and RFC 6090. An x of the wrong length, at or above the field
+    /// prime, or not on the curve is refused.
+    fn decode_pubkey(pubkey: &[u8]) -> Result<p384::PublicKey, Error> {
+        if pubkey.len() != P384_LEN {
+            return Err(Error::Dh);
+        }
+        // The `p384` crate has no x-coordinate-only decoding function, so we
+        // encode the x-coordinate as a SEC1 compressed point with an
+        // (arbitrarily) even y-coordinate (SEC1 prefix `0x02`). Either y gives
+        // the same x of the shared point, so the choice does not matter.
+        let mut compressed = [0_u8; 1 + P384_LEN];
+        compressed[0] = 0x02;
+        compressed[1..].copy_from_slice(pubkey);
+        p384::PublicKey::from_sec1_bytes(&compressed).or(Err(Error::Dh))
+    }
+}
+
+#[cfg(feature = "p384")]
+impl Dh for P384 {
+    fn name(&self) -> &'static str {
+        "P384"
+    }
+
+    fn pub_len(&self) -> usize {
+        P384_LEN // x-coordinate only
+    }
+
+    fn priv_len(&self) -> usize {
+        P384_LEN
+    }
+
+    fn dh_len(&self) -> usize {
+        P384_LEN
+    }
+
+    fn set(&mut self, privkey: &[u8]) {
+        let mut bytes = [0_u8; P384_LEN];
+        copy_slices!(privkey, bytes);
+        self.privkey = bytes;
+        self.derive_pubkey();
+    }
+
+    fn generate(&mut self, rng: &mut dyn Random) -> Result<(), Error> {
+        // Reject the (negligibly rare) zero or out-of-range scalars.
+        let mut bytes = [0_u8; P384_LEN];
+        loop {
+            rng.try_fill_bytes(&mut bytes)?;
+            if p384::SecretKey::from_bytes(&bytes.into()).is_ok() {
+                break;
+            }
+        }
+        self.privkey = bytes;
+        self.derive_pubkey();
+        Ok(())
+    }
+
+    fn pubkey(&self) -> &[u8] {
+        &self.pubkey
+    }
+
+    fn privkey(&self) -> &[u8] {
+        &self.privkey
+    }
+
+    fn dh(&self, pubkey: &[u8], out: &mut [u8]) -> Result<(), Error> {
+        let secret_key = p384::SecretKey::from_bytes(&self.privkey.into()).or(Err(Error::Dh))?;
+        let secret_key_scalar = secret_key.to_nonzero_scalar();
+        let public_key = Self::decode_pubkey(pubkey)?;
+        let dh_output = p384::ecdh::diffie_hellman(secret_key_scalar, public_key.as_affine());
         copy_slices!(dh_output.raw_secret_bytes(), out);
         Ok(())
     }
@@ -848,6 +963,111 @@ mod tests {
             hex::encode(output),
             "D6840F6B42F6EDAFD13116E0E12565202FEF8E9ECE7DCE03812464D04B9442DE".to_lowercase()
         );
+    }
+
+    // RFC 5903, section 8.2 (the 384-bit random ECP group): the published
+    // vector, independent of this code. Public keys are the x coordinates
+    // only, as the P384 DH encodes them. Added by posh.
+    #[cfg(feature = "p384")]
+    const P384_RFC5903_I: &str = "\
+        099F3C7034D4A2C699884D73A375A67F7624EF7C6B3C0F160647B67414DCE655\
+        E35B538041E649EE3FAEF896783AB194";
+    #[cfg(feature = "p384")]
+    const P384_RFC5903_GIX: &str = "\
+        667842D7D180AC2CDE6F74F37551F55755C7645C20EF73E31634FE72B4C55EE6\
+        DE3AC808ACB4BDB4C88732AEE95F41AA";
+    #[cfg(feature = "p384")]
+    const P384_RFC5903_R: &str = "\
+        41CB0779B4BDB85D47846725FBEC3C9430FAB46CC8DC5060855CC9BDA0AA2942\
+        E0308312916B8ED2960E4BD55A7448FC";
+    #[cfg(feature = "p384")]
+    const P384_RFC5903_GRX: &str = "\
+        E558DBEF53EECDE3D3FCCFC1AEA08A89A987475D12FD950D83CFA41732BC509D\
+        0D1AC43A0336DEF96FDA41D0774A3571";
+    #[cfg(feature = "p384")]
+    const P384_RFC5903_GIRX: &str = "\
+        11187331C279962D93D604243FD592CB9D0A926F422E47187521287E7156C5C4\
+        D603135569B9E9D09CF5D4A270F59746";
+
+    #[test]
+    #[cfg(feature = "p384")]
+    fn test_p384_rfc5903() {
+        let mut i = P384::default();
+        i.set(&Vec::<u8>::from_hex(P384_RFC5903_I).unwrap());
+        assert_eq!(hex::encode(i.pubkey()), P384_RFC5903_GIX.to_lowercase(), "initiator public x");
+
+        let mut r = P384::default();
+        r.set(&Vec::<u8>::from_hex(P384_RFC5903_R).unwrap());
+        assert_eq!(hex::encode(r.pubkey()), P384_RFC5903_GRX.to_lowercase(), "responder public x");
+
+        let mut output = [0_u8; 48];
+        i.dh(&Vec::<u8>::from_hex(P384_RFC5903_GRX).unwrap(), &mut output).unwrap();
+        assert_eq!(hex::encode(output), P384_RFC5903_GIRX.to_lowercase(), "shared x from i");
+
+        let mut output = [0_u8; 48];
+        r.dh(&Vec::<u8>::from_hex(P384_RFC5903_GIX).unwrap(), &mut output).unwrap();
+        assert_eq!(hex::encode(output), P384_RFC5903_GIRX.to_lowercase(), "shared x from r");
+    }
+
+    #[test]
+    #[cfg(feature = "p384")]
+    fn test_p384_rejects_invalid_pubkeys() {
+        let mut keypair = P384::default();
+        keypair.set(&Vec::<u8>::from_hex(P384_RFC5903_I).unwrap());
+        let mut output = [0_u8; 48];
+
+        // x equal to the field prime p = 2^384 - 2^128 - 2^96 + 2^32 - 1
+        // (RFC 5903, section 3.2).
+        let p = Vec::<u8>::from_hex(
+            "FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE\
+             FFFFFFFF0000000000000000FFFFFFFF",
+        )
+        .unwrap();
+        assert!(keypair.dh(&p, &mut output).is_err(), "accepted x == p");
+
+        // x greater than the field prime.
+        assert!(keypair.dh(&[0xff_u8; 48], &mut output).is_err(), "accepted x > p");
+
+        // An x that is not on the curve: for about half of all x, x^3 - 3x + b
+        // is not a square mod p. The `p384` crate's own decompression is the
+        // oracle that picks one; the DH must refuse every such x.
+        let mut refused = 0;
+        for n in 0_u8..64 {
+            let mut x = [0_u8; 48];
+            x[47] = n;
+            let mut compressed = [0_u8; 49];
+            compressed[0] = 0x02;
+            compressed[1..].copy_from_slice(&x);
+            if p384::PublicKey::from_sec1_bytes(&compressed).is_err() {
+                assert!(keypair.dh(&x, &mut output).is_err(), "accepted off-curve x = {n}");
+                refused += 1;
+            }
+        }
+        assert!(refused > 0, "found no off-curve x below 64 to test with");
+
+        // Wrong lengths, including the 97-byte uncompressed SEC1 encoding.
+        let sec1 = [&[0x04_u8][..], &[0_u8; 96][..]].concat();
+        for bad in [&[0_u8; 47][..], &[0_u8; 49][..], &sec1[..], &[][..]] {
+            assert!(keypair.dh(bad, &mut output).is_err(), "accepted {}-byte key", bad.len());
+        }
+    }
+
+    #[test]
+    #[cfg(all(feature = "p384", feature = "use-getrandom"))]
+    fn test_p384_generate() {
+        let mut rng = OsRng;
+        for _ in 0..16 {
+            let mut a = P384::default();
+            let mut b = P384::default();
+            a.generate(&mut rng).unwrap();
+            b.generate(&mut rng).unwrap();
+            assert_eq!(a.pubkey().len(), a.pub_len(), "public key length");
+            let mut out_a = [0_u8; 48];
+            let mut out_b = [0_u8; 48];
+            a.dh(b.pubkey(), &mut out_a).unwrap();
+            b.dh(a.pubkey(), &mut out_b).unwrap();
+            assert_eq!(out_a, out_b, "both sides derive the same secret");
+        }
     }
 
     #[test]

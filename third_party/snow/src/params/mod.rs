@@ -46,6 +46,10 @@ pub enum DHChoice {
     #[cfg(feature = "p256")]
     /// The P-256 elliptic curve.
     P256,
+    #[cfg(feature = "p384")]
+    /// The P-384 elliptic curve, x coordinate only (RFC 6090), as the Noise
+    /// project's working document "MLKEM for Noise" names it. Added by posh.
+    P384,
 }
 
 impl FromStr for DHChoice {
@@ -58,6 +62,8 @@ impl FromStr for DHChoice {
             "448" => Ok(Curve448),
             #[cfg(feature = "p256")]
             "P256" => Ok(P256),
+            #[cfg(feature = "p384")]
+            "P384" => Ok(P384),
             _ => Err(PatternProblem::UnsupportedDhType.into()),
         }
     }

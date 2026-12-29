@@ -186,7 +186,10 @@ impl HandshakeState {
         if !(dh.is_on() && key.is_on()) {
             return Err(StateProblem::MissingKeyMaterial.into());
         }
-        dh.dh(&**key, &mut dh_out)?;
+        // posh: pass only the key's own length, not the whole MAXDHLEN buffer,
+        // as snow's main branch does since its P-521 support; a DH whose keys
+        // are shorter than MAXDHLEN and checks the length (P384) needs it.
+        dh.dh(&key[..dh.pub_len()], &mut dh_out)?;
         Ok(dh_out)
     }
 
