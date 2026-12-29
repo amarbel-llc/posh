@@ -22,6 +22,8 @@
 // next flight whole; any later datagram of a completed flight makes it send
 // that answer again (a lost answer is recovered by the client's resend).
 // Each client trial prints one line: `TRIAL n ms=<join|none> sent=<datagrams>`.
+// <flights> may instead be `tcp:ROUNDS:REQ:RESP[:cold]`, a TCP exchange (see
+// `TcpShape`); then `sent` is 0, since TCP does its own resends.
 
 use std::collections::HashMap;
 use std::net::UdpSocket;
@@ -206,8 +208,107 @@ fn arg<T: std::str::FromStr>(a: &[String], i: usize) -> T {
         .unwrap_or_else(|| panic!("argument {i} missing or malformed; see the header"))
 }
 
+/// A TCP exchange, for the bootstrap over chat (XMPP), whose legs are TCP:
+/// `tcp:ROUNDS:REQ:RESP` is ROUNDS request/response round trips of REQ and
+/// RESP bytes over one connection opened before the trials (a chat
+/// connection that is already up); `tcp:ROUNDS:REQ:RESP:cold` opens a new
+/// connection in every trial and times it too (a chat connection that must
+/// be made again after a roam: TCP, TLS, the stream, authentication).
+struct TcpShape {
+    rounds: u32,
+    req: usize,
+    resp: usize,
+    cold: bool,
+}
+
+fn parse_tcp(s: &str) -> Option<TcpShape> {
+    let mut p = s.strip_prefix("tcp:")?.split(':');
+    let shape = TcpShape {
+        rounds: p.next()?.parse().ok()?,
+        req: p.next()?.parse().ok()?,
+        resp: p.next()?.parse().ok()?,
+        cold: p.next() == Some("cold"),
+    };
+    Some(shape)
+}
+
+fn tcp_server(port: u16, shape: &TcpShape) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).expect("bind");
+    for conn in listener.incoming() {
+        let Ok(mut conn) = conn else { continue };
+        let (req, resp) = (shape.req, shape.resp);
+        std::thread::spawn(move || {
+            let _ = conn.set_nodelay(true);
+            let mut buf = vec![0u8; req];
+            let reply = vec![0u8; resp];
+            while conn.read_exact(&mut buf).is_ok() {
+                if conn.write_all(&reply).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn tcp_connect(addr: &str, give_up: Duration) -> Option<std::net::TcpStream> {
+    let sa: std::net::SocketAddr = addr.parse().expect("host:port");
+    let c = std::net::TcpStream::connect_timeout(&sa, give_up).ok()?;
+    c.set_nodelay(true).ok()?;
+    Some(c)
+}
+
+fn tcp_rounds(c: &mut std::net::TcpStream, shape: &TcpShape, deadline: Instant) -> bool {
+    use std::io::{Read, Write};
+    let req = vec![0u8; shape.req];
+    let mut resp = vec![0u8; shape.resp];
+    for _ in 0..shape.rounds {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() || c.set_read_timeout(Some(left)).is_err() {
+            return false;
+        }
+        if c.write_all(&req).is_err() || c.read_exact(&mut resp).is_err() {
+            return false;
+        }
+    }
+    true
+}
+
+fn tcp_client(addr: &str, shape: &TcpShape, give_up: Duration, trials: u32) {
+    let mut warm = None;
+    for t in 1..=trials {
+        if !shape.cold && warm.is_none() {
+            warm = tcp_connect(addr, give_up); // not timed: the connection is already up
+        }
+        let start = Instant::now();
+        let deadline = start + give_up;
+        let ok = if shape.cold {
+            tcp_connect(addr, give_up).is_some_and(|mut c| tcp_rounds(&mut c, shape, deadline))
+        } else {
+            warm.as_mut().is_some_and(|c| tcp_rounds(c, shape, deadline))
+        };
+        if ok {
+            println!("TRIAL {t} ms={} sent=0", start.elapsed().as_millis());
+        } else {
+            println!("TRIAL {t} ms=none sent=0");
+            warm = None;
+        }
+        std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().collect();
+    if let Some(shape) = a.get(3).and_then(|s| parse_tcp(s)) {
+        match a.get(1).map(String::as_str) {
+            Some("server") => tcp_server(arg(&a, 2), &shape),
+            Some("client") => {
+                tcp_client(&a[2], &shape, Duration::from_millis(arg(&a, 6)), arg(&a, 7));
+            },
+            _ => panic!("usage: see the header of explore-handshake-model.rs"),
+        }
+        return;
+    }
     match a.get(1).map(String::as_str) {
         Some("server") => server(arg(&a, 2), &parse_flights(&a[3])),
         Some("client") => client(

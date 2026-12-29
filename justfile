@@ -1271,6 +1271,15 @@ explore-lossy-link rtt_ms="1000" loss_pct="30" rate_kbit="50" ssh="real" runs="1
 #   B, first contact:           1x1200,2x1100,1x1000,1x300
 #   B, post-quantum hybrid:     2x1150,2x1150
 #   Q, QUIC-shaped mutual TLS:  1x1200,3x1100,2x1000,1x100
+#   N, Noise IK:                1x900,1x150
+#   N, PQ with IKpsk2+ML-KEM:   2x1150,1x200
+#   N, PQ with IKnoss+mlkem:    4x1150,3x800 (resend_ms 3000)
+#   C, chat already connected:  tcp:1:1200:600
+#   C, chat connection anew:    tcp:5:500:1500:cold
+# A `tcp:ROUNDS:REQ:RESP[:cold]` flights value models a TCP exchange instead
+# (ROUNDS request/response round trips over one connection; `cold` times a
+# new connection per trial, else one is made before the trials); its `sent`
+# is 0, since the kernel does the resending.
 # Each trial prints `TRIAL n ms=<join|none> sent=<n>`; the last line, RESULT,
 # gives the median, the 90th percentile and the failures over `trials`. The
 # ssh rows to compare with are in ADR 0010.
