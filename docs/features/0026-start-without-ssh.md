@@ -100,7 +100,7 @@ shape.
 | piggy's minted keys (RFC 0014) | **yes, where it runs** | A leaf key that lives only in the holder's memory and is not exportable. What matters as much is where the holder's **intermediate** key lives, since it issues leaves with no card; piggy-ca(1) says a holder restart loses its keys, which suggests memory only, but that is to be confirmed by piggy (below). |
 | piggy's signed acts (RFC 0013/0016) | **yes, for revocation** | A withdrawal act names an intermediate or leaf by digest. piggy says where verifiers obtain revocations "is the consumers' concern": this record names a place (§3). |
 | markl-id (every key, signature and digest names its algorithm) | **yes** | On the wire in a compact binary form (§6). |
-| Noise IK | **the shape, not the suite** | One round trip, the initiator knows the responder's static key, the initiator's identity is encrypted. Noise defines only Curve25519 and Curve448 for DH; a P-384 Noise suite is not standard, so posh would be inventing one. |
+| Noise (IK, NK) | **B takes the shape; Design N takes the protocol** | One round trip, the initiator knows the responder's static key, the initiator's identity is encrypted. Noise defines only Curve25519 and Curve448 for DH, so with P-384 for the exchange posh would be inventing a suite (B uses HPKE instead). With X25519 for the exchange and the P-384 card chain as the identity, standard Noise NK works as it is: Design N. |
 | HPKE (RFC 9180) | **yes, as the building block of Design B** | A reviewed, standard "encrypt to a static public key" with named, replaceable KEM, KDF and AEAD identifiers, including DHKEM(P-384) and post-quantum KEMs. |
 | WireGuard | **the ideas, not the software** | One round trip; a timestamp that must grow per peer, against replay (TAI64N); `mac1` keyed by the responder's public key, so a stranger gets silence; a cookie reply under load. The software is not reused: it is Curve25519 only, works at the IP layer and needs root. |
 | QUIC with TLS 1.3 (RFC 9000/9001), DTLS 1.3 | **Design Q** | Reviewed and complete, with mutual X.509 certificates. Costs more round trips and datagrams (measured below). |
@@ -465,6 +465,69 @@ L -> C : HANDSHAKE_DONE; stream: { port, key }
   exchange. Its post-quantum hybrid uses X25519, which may conflict with the
   card root's P-384-only rule (below).
 
+## Design N: standard Noise, X25519 for the exchange, the card chain as the identity
+
+Added after circus/proud-hickory/ronald pointed out, before the operator
+ruled, that §1 had dismissed Noise for the wrong reason. Identity and key
+exchange are separate: the exchange can be standard Noise over X25519, while
+the identity stays the P-384 session leaf under the card root, signed over
+the Noise handshake hash and carried inside Noise's encrypted payload.
+
+**The pattern is Noise NK, not IK.** IK needs the client to have a static
+X25519 key, and the card root cannot certify one (its leaves are P-384). In
+NK the client is anonymous to Noise and known to the host only through the
+leaf and the signature in the payload; the host's static key is known to the
+client beforehand, as in B.
+
+```plantuml
+@startuml
+title Design N: Noise_NK_25519_AESGCM_SHA256 + a P-384 leaf signature in the payload
+participant "posh endpoint" as C
+participant "listener" as L
+note over C: knows the host's static X25519 key\n(bound by its host leaf, from enrollment)
+C -> L : msg1: e, es + encrypted payload\n{ timestamp, session leaf (P-384), intermediate digest,\n  request, P-384 signature over the Noise handshake hash h }\n+ type, index, mac1, mac2, padding (one datagram, about 900 B)
+note over L: mac1, length, replay and role checks as in B;\nverify chain to a session CA key, and the signature over h
+L -> C : msg2: e, ee + encrypted payload { port, key, listener time }\n(one datagram, about 150 B)
+C -> L : posh UDP transport (unchanged)
+@enduml
+```
+
+- **Why the signature is over `h`:** at the point the payload is encrypted,
+  Noise's handshake hash covers the host's static key and the client's
+  ephemeral key. A signature over it cannot be lifted onto another ephemeral
+  key or another host. Replay of the whole msg1 is met by B's four rules,
+  unchanged. Identity hiding is as in B and Noise IK: the payload is under
+  `es`, so a later theft of the host's static key reveals recorded identities,
+  not session keys (`ee` protects msg2).
+- **What it gives:** B's single round trip and smaller datagrams (msg1 about
+  900 B, msg2 about 150 B), and a handshake that is a published, analysed
+  pattern with maintained implementations (the `snow` crate in Rust) in place
+  of posh's own composition of HPKE, HKDF and a signature. What posh still
+  adds is small: one signature in the first payload, and the replay rules.
+  A signature inside a Noise payload is a common extension, not part of the
+  Noise specification; the security review still has to look at it.
+- **What it costs:**
+  - The host's static key is **X25519**, and the host leaf (or an extension
+    in it) must bind an X25519 public key under a P-384 CA. Whether the card
+    root may certify a non-P-384 key at all is part of the operator's
+    question.
+  - The client's ephemeral key is X25519, so a transport key exchange is
+    X25519, not P-384. Ruling r-4106b7 (2026-12-07) agrees to the hybrid
+    X25519MLKEM768 for certificates and TLS; papi's rule that new keys be
+    P-384 only covers, as far as this record can tell, the card's own keys.
+    Which holds for a transport's exchange is not settled; see the
+    operator's question.
+  - **Post-quantum:** Noise has hybrid extensions (the `hfs` modifier, and
+    KEM-based Noise designs), but none is part of the published specification
+    yet and `snow`'s support is behind a feature flag. B's post-quantum step
+    (a hybrid HPKE KEM, RFC 9180 suites) is more settled today. Either way the
+    first message grows to two datagrams.
+- **Does it break?** Not that this record has found. The second reader's
+  findings 1 to 14 apply to N exactly as to B (roles, durable replay state,
+  fixed-length first message, pre-authentication parsing, the ssh race), and
+  their answers carry over. It has not had its own adversarial reading yet;
+  posh/kind-pine is asked to read this section before `experimental`.
+
 ## Measurements of the model
 
 `just explore-handshake-model RTT LOSS RATE FLIGHTS TRIALS DUP` on the
@@ -482,6 +545,7 @@ Measured 2026-12-29, 30 trials per row, rate 50 kbit, no failure in any row
 | design (flights) | 500 ms / 10 % | 1 s / 30 % | 2 s / 50 % |
 |---|---|---|---|
 | B, one round trip (`1x1000,1x300`) | median 0.7 s, p90 1.7 s | median 2.2 s, p90 4.3 s, max 7.4 s | median 3.3 s, p90 11.4 s |
+| N, Noise NK (`1x900,1x150`) | median 0.7 s, p90 1.7 s | median 2.2 s, p90 4.3 s, max 6.3 s | median 4.2 s, p90 7.4 s, max 17.6 s |
 | B, INIT sent twice (`dup` 2) | — | — | median 3.2 s, p90 5.4 s, max 7.4 s |
 | B under load, with the cookie (`1x1000,1x80,1x1000,1x300`) | — | median 4.5 s, p90 6.5 s | — |
 | B, post-quantum hybrid (`2x1150,2x1150`) | median 1.7 s, p90 2.3 s | median 2.8 s, p90 4.6 s | median 6.5 s, p90 9.7 s |
@@ -509,7 +573,12 @@ since both recipes shape the link the same way.
 - **Both designs remove the failure.** At 2 s / 50 % ssh never connects; every
   trial of every modelled design finished. That alone is the operator's
   problem solved, whichever design is chosen.
-- **B is about twice as fast as Q at every point,** and its tail is much
+- **B and N are the same on the link.** Both are one datagram each way, and
+  every datagram is well under the link's MTU; the 2 s / 50 % medians (3.3 s
+  and 4.2 s) differ by less than one resend, which is run-to-run variance at
+  30 trials, not a property of either. The choice between them is not a
+  speed choice.
+- **B (and N) are about twice as fast as Q at every point,** and its tail is much
   shorter. The reason is the count of datagrams that must all arrive: B needs
   one each way, Q needs a flight of three and then a flight of two. At 50 %
   loss a three-datagram flight arrives whole one time in eight.
@@ -526,8 +595,8 @@ since both recipes shape the link the same way.
   not refused.
 - **Post-quantum costs one extra datagram each way,** about 0.5 to 3 s. It
   stays well inside ssh's time.
-- **What the model does not show:** the CPU cost of the cryptography (well
-  under a millisecond per operation, to be measured in step 1); loss that is
+- **What the model does not show:** the CPU cost of the cryptography (not
+  measured, to be measured in step 1); loss that is
   not random (bursts, a dead path); the real QUIC stack. The netem queue is
   shared by both directions, as in ADR 0010.
 
@@ -576,7 +645,17 @@ since both recipes shape the link the same way.
    the client's cache. The card root is configured on the listener by hand
    from the papi signer file until papi#136 settles how hosts trust it.
 3. The endpoint: if enrolled and holding a leaf, the handshake instead of the
-   ssh bootstrap, with ssh raced after 5 s.
+   ssh bootstrap, with ssh raced as §8 says.
+
+The same three parts make Design N's step 1, with Noise NK (the `snow` crate)
+in place of HPKE.
+
+**What step 1 waits for.** Two things do not exist yet: a piggy profile for
+host leaves (the session hierarchy cannot issue them), and a way for the root
+to say which CA key signs which role (§3 "Roles"). What can be built and
+tested before them: the listener, the handshake, the replay rules and the
+endpoint's switch, with test keys and the two CA key sets configured by hand,
+inside the emulated link. **Use on a real host waits for both.**
 
 **Size, guessed, not measured:** about 1500 to 2500 lines of Rust, plus
 dependencies for P-384, HPKE and X.509 parsing (whether an existing HPKE crate
@@ -595,17 +674,18 @@ security review.
 
 ## Comparison
 
-| | A: ssh, rarely (ADR 0010) | B: posh handshake | Q: QUIC + mutual TLS |
-|---|---|---|---|
-| ssh needed | first join after a reboot | enrollment only | enrollment only |
-| card needed per join | ssh's own rules | no (holder, weekly tap) | no (holder, weekly tap) |
-| round trips to the key | ssh's: many, over TCP | 1 | 2 |
-| datagrams that must all arrive | — | 1 each way | 1, then 3, then 2, then 1 |
-| reviewed construction | yes (ssh) | standard parts, new composition: needs review | yes |
-| new dependencies | none | P-384, HPKE, X.509 parsing | quinn, rustls, a crypto provider |
-| posh owns authentication | no | yes | yes (with a reviewed protocol) |
-| post-quantum later | ssh's | INIT and RESP become 2 datagrams each | in the libraries; X25519 hybrid |
-| a stranger sees | sshd's banner | silence | a QUIC endpoint |
+| | A: ssh, rarely (ADR 0010) | B: posh handshake | N: Noise NK + card identity | Q: QUIC + mutual TLS |
+|---|---|---|---|---|
+| ssh needed | first join after a reboot | enrollment only | enrollment only | enrollment only |
+| card needed per join | ssh's own rules | no (holder, weekly tap) | no (holder, weekly tap) | no (holder, weekly tap) |
+| round trips to the key | ssh's: many, over TCP | 1 | 1 | 2 |
+| datagrams that must all arrive | — | 1 each way | 1 each way | 1, then 3, then 2, then 1 |
+| key exchange | ssh's | P-384 | X25519 | X25519 (hybrid with ML-KEM in the libraries) |
+| reviewed construction | yes (ssh) | standard parts, posh's composition: needs review | a published pattern plus one signature in the payload: needs a smaller review | yes |
+| new dependencies | none | P-384, HPKE, X.509 parsing | `snow`, P-384 signatures, X.509 parsing | quinn, rustls, a crypto provider |
+| posh owns authentication | no | yes | yes | yes (with a reviewed protocol) |
+| post-quantum later | ssh's | hybrid HPKE suite: 2 datagrams each way | Noise hybrid extensions, not yet in the specification | in the libraries |
+| a stranger sees | sshd's banner | silence | silence | a QUIC endpoint |
 
 ## What other repositories must provide
 
@@ -624,16 +704,18 @@ them.
 
 ## Questions for the operator
 
-1. **Which design:** B (one round trip, posh's own composition of standard
-   parts, needs a security review), Q (two round trips, a reviewed protocol,
-   a large dependency), or neither for now (ADR 0010's option A first, and
-   decide after measuring how often a join is still cold).
-2. **Whether to build B's first step** now, or after option A is measured.
-3. **The ephemeral key exchange:** the card root's P-384-only rule (papi
-   RFC 0001, amendment 36) and the 2026-12-07 ruling that agrees to the hybrid
-   X25519MLKEM768 for certificates and TLS do not say which holds for a
-   transport's ephemeral share. B can use P-384 (and later P-384 with
-   ML-KEM-768); Q's libraries offer X25519MLKEM768.
+1. **May the key exchange use X25519?** This comes first, because it decides
+   whether posh must invent anything. With X25519, Design N (standard Noise)
+   is open; without it, Design B (P-384 through HPKE) is the one-round-trip
+   design. The card root's P-384-only rule (papi RFC 0001, amendment 36) and
+   ruling r-4106b7 (2026-12-07, the hybrid X25519MLKEM768 for certificates
+   and TLS) do not say which holds for a transport's exchange, nor whether a
+   host leaf may bind an X25519 key.
+2. **Which design:** N (if X25519 is allowed), B, Q, or neither for now
+   (ADR 0010's option A first, and decide after measuring how often a join is
+   still cold).
+3. **Whether to build the chosen design's first step** now (testable with test
+   keys; real use waits for piggy and papi), or after option A is measured.
 4. **Intermediate lifetime:** seven days (a thief of a running laptop keeps
    access up to a week, unless revoked) or one day (a card tap a day).
 5. **Default listening:** all interfaces, silent without `mac1`; or only
@@ -666,6 +748,18 @@ The reader found the key schedule sound for host authentication and for the
 forward secrecy of RESP, provided both ephemeral keys are erased after use;
 the HPKE mode and exporter use were not reviewed in detail. That remains for
 the security review that `experimental` requires.
+
+### A later reading, before the ruling
+
+circus/proud-hickory/ronald (2026-12-29, at `f35db8f8`) found that one design
+was missing: standard Noise with X25519 for the exchange and the P-384 card
+chain as the identity. Accepted: it is Design N above (Noise NK rather than
+IK, because the card root cannot certify an X25519 client key), measured in
+the model, and the X25519 question moved to the front of the operator's
+questions, since it decides between N and B. Also accepted: §9 now says what
+step 1 waits for (a piggy host leaf profile and the root's role marking) and
+what can be built before them; and a leftover "well under a millisecond" was
+removed.
 
 ## References
 
