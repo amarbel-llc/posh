@@ -322,7 +322,15 @@ pid record can be arbitrarily old, and a pid-only liveness gate would
 read a recycled pid as a live foreign owner forever, poisoning the
 deterministic name with EADDRINUSE; the successor's bind therefore adds
 ONE connect probe of the contended socket at spawn (not the per-tick
-probing posh#147 removed) and reclaims when nothing accepts. (2) A
+probing posh#147 removed) and reclaims when nothing accepts. *Amended
+2026-12-29 (posh#211, an outage of the mux to one server):* a LIVE owner that
+accepts no longer keeps the name. A newer remote half for the same id
+stops it with SIGTERM, after its argv (`/proc/<pid>/cmdline`, Linux only)
+proves it is `posh-server agent --client-id <id>`, then binds; before,
+the newer half had already printed POSH CONNECT and died silently on
+EADDRINUSE, leaving its client a dead port. The client id also carries a
+per-endpoint hash now, so the halves of two endpoints on one client host
+never contend. (2) A
 STALLED-but-alive mux owner (SIGSTOP, wedged loop) that entered the
 kept state pins `agent/sock` at its fast-failing socket: a later-active
 sibling defers to the live pid, so healing waits on the owner's own

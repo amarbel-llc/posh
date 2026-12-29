@@ -1638,6 +1638,7 @@ fn seed_ssh_options(
 /// own closure (an in-process fake peer) at the same seam. Each attempt is
 /// bounded by the ssh [`MUX_BOOTSTRAP_CONNECT_TIMEOUT_SECS`].
 fn establish_wire(dest: &str, family: Family, port_range: Option<String>) -> Result<Connection> {
+    let tail = agent_tail(dest, family, port_range.as_deref());
     let opts = mux_ssh_options(family, port_range);
     // Detached (no tty), so never the modal-hosted driver: a prompt here
     // cannot be answered. The cold first connect under a live takeover runs
@@ -1645,13 +1646,46 @@ fn establish_wire(dest: &str, family: Family, port_range: Option<String>) -> Res
     // daemon ([`seed_cold_endpoint`], posh#198); a reconnect has trust
     // already and runs here.
     let (host, port, key_b64) =
-        crate::remote::sshwrap::bootstrap(dest, &agent_tail(), &opts, None)?;
+        crate::remote::sshwrap::bootstrap(dest, &tail, &opts, None)?;
     wire_from_report(&host, port, &key_b64, family)
 }
 
-/// The endpoint's bootstrap tail: `posh-server agent --client-id <id>`.
-fn agent_tail() -> Vec<String> {
-    vec!["agent".to_string(), "--client-id".to_string(), client_id()]
+/// The endpoint's bootstrap tail: `posh-server agent --client-id <id>`, the
+/// id made per endpoint ([`endpoint_client_id`]).
+fn agent_tail(dest: &str, family: Family, port_range: Option<&str>) -> Vec<String> {
+    let (user, host) = split_dest(dest);
+    let key = dest_key(user, host, family, port_range);
+    let id = match mux_dir() {
+        Ok(dir) => endpoint_client_id(&client_id(), &dir, &key),
+        Err(_) => client_id(),
+    };
+    vec!["agent".to_string(), "--client-id".to_string(), id]
+}
+
+/// The client id one local endpoint gives its remote half (posh#290): the
+/// host's [`client_id`] plus a short hash of the endpoint's socket dir, its
+/// destination key and this build's protocol stamp. Two endpoints on one
+/// client host (another build, another `POSH_DIR`, `-4`) then never claim
+/// the same remote name and stop each other's half; one endpoint keeps the
+/// same id across its reconnects, so its newer half takes the name over
+/// from its older one. An older remote accepts the id as it is (`.` is in
+/// the id charset).
+fn endpoint_client_id(base: &str, mux_dir: &Path, key: &str) -> String {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    let parts: [&[u8]; 3] = [
+        mux_dir.as_os_str().as_encoded_bytes(),
+        key.as_bytes(),
+        MUX_PROTO_STAMP.as_bytes(),
+    ];
+    for part in parts {
+        for byte in part.iter().chain(std::iter::once(&0u8)) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    format!("{base}.{:08x}", hash >> 32)
 }
 
 /// The tail of a wire establish: the bootstrap's `(host, port, key)` report →
@@ -1698,7 +1732,7 @@ pub fn seed_cold_endpoint(
         crate::remote::sshwrap::shared_control_path(),
     );
     let (host, port, key) =
-        crate::remote::sshwrap::bootstrap(dest, &agent_tail(), &opts, Some(takeover))?;
+        crate::remote::sshwrap::bootstrap(dest, &agent_tail(dest, family, port_range), &opts, Some(takeover))?;
     // The ssh phase retired the progress modal; the spawn + hello that follow
     // run behind a fresh one.
     takeover.ensure_modal();
@@ -3613,7 +3647,8 @@ pub fn seed_cold_endpoint_foreground(
         port_range.map(str::to_string),
         crate::remote::sshwrap::shared_control_path(),
     );
-    let (host, port, key) = crate::remote::sshwrap::bootstrap(dest, &agent_tail(), &opts, None)?;
+    let (host, port, key) =
+        crate::remote::sshwrap::bootstrap(dest, &agent_tail(dest, family, port_range), &opts, None)?;
     Ok(Some(SeededEndpoint { host, port, key }))
 }
 
@@ -7533,6 +7568,21 @@ mod tests {
         let id = client_id();
         assert!(!id.is_empty());
         assert_eq!(sanitize_id(&id), id, "client_id must already be sanitized");
+    }
+
+    /// posh#290: two endpoints on one client host give their remote halves
+    /// different names; one endpoint always gives the same one.
+    #[test]
+    fn each_local_endpoint_gives_its_remote_half_its_own_stable_id() {
+        let dir_a = Path::new("/run/user/1/posh/mux");
+        let dir_b = Path::new("/tmp/posh-1/mux");
+        let id = endpoint_client_id("laptop", dir_a, "server.example");
+        assert_eq!(id, endpoint_client_id("laptop", dir_a, "server.example"), "stable across reconnects");
+        assert!(id.starts_with("laptop."), "{id}");
+        assert_eq!(sanitize_id(&id), id, "the id stays in the remote's charset");
+        assert_ne!(id, endpoint_client_id("laptop", dir_b, "server.example"), "another POSH_DIR");
+        assert_ne!(id, endpoint_client_id("laptop", dir_a, "server.example-4"), "another family");
+        assert_ne!(id, endpoint_client_id("laptop", dir_a, "other.example"), "another host");
     }
 
     // --- The M1 E2E (Task 5, docs/plans/2026-07-28-mux-endpoint-m1-impl.md):

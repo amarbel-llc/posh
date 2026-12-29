@@ -768,11 +768,15 @@ _POSH_CONGESTION_
 
 _POSH_CLIENT_ID_
 	Override the client-host identity the mux endpoint reports to the
-	remote (default: the local hostname). The id names the remote
-	per-client-host socket _agent/mux-<id>.sock_ and is what the
-	FDR 0014 election ranks, so set it when two client machines share a
-	hostname. Sanitized before use: letters, digits, dot, underscore,
-	and dash pass through; any other byte becomes a dash.
+	remote (default: the local hostname). Each endpoint appends a dot and
+	a short hash of its socket directory, destination and protocol
+	version, so the remote socket is _agent/mux-<id>.<hash>.sock_: two
+	endpoints on one client host (another build, another _POSH_DIR_,
+	*-4*) never share a remote name, and one endpoint keeps its name
+	across reconnects (posh#211). The id is what the FDR 0014 election
+	ranks; set it when two client machines share a hostname. Sanitized
+	before use: letters, digits, dot, underscore, and dash pass through;
+	any other byte becomes a dash.
 
 _POSH_MUX_PERSIST_
 	Seconds the mux endpoint's connection lingers after the last local

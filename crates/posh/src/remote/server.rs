@@ -198,7 +198,25 @@ pub fn run_agent_only(
     // down"), so the endpoint's Drop releases its socket, marker, pid file,
     // and any owned agent/sock claim.
     util::install_daemon_signal_handlers();
-    let endpoint = crate::remote::agent::AgentEndpoint::from_env_mux(client_id)?;
+    // posh#290: the client already holds our POSH CONNECT, so a failure to
+    // claim the name from here on is otherwise silent (a port nobody
+    // serves). Open the per-client log first, so a takeover or a refusal is
+    // recorded; the directory may not exist yet on a first start.
+    let log_path = crate::session::socket_base_from_env()
+        .join("agent")
+        .join(format!("mux-{client_id}.log"));
+    let _ = util::log_init(&log_path);
+    let endpoint = match crate::remote::agent::AgentEndpoint::from_env_mux(client_id) {
+        Ok(endpoint) => endpoint,
+        Err(e) => {
+            let _ = util::log_init(&log_path);
+            util::log_write(
+                "error",
+                &format!("agent-only server pid={} cannot claim mux-{client_id}: {e}", std::process::id()),
+            );
+            return Err(e);
+        }
+    };
     // posh#161: this process OWNS agent/sock, and the M2 channel table
     // creates sessions from here (`connect_named_daemon` → the daemon
     // double-forks inheriting our env) — seed SSH_AUTH_SOCK so those sessions

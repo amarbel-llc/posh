@@ -303,11 +303,20 @@ impl AgentEndpoint {
             // genuinely live foreign owner, once per endpoint spawn):
             // nothing accepting ⇒ a leftover, reclaimed.
             Some(pid) => {
-                let dead_or_previous_life = match endpoint_pid(&dir, &stem) {
+                let recorded = endpoint_pid(&dir, &stem);
+                let dead_or_previous_life = match recorded {
                     Some(recorded) => recorded == pid || !pid_alive(recorded),
                     None => true, // no liveness record ⇒ crash leftover
                 };
-                if dead_or_previous_life || crate::session::socket_is_dead(&own_sock) {
+                // A live owner of the same name is an older remote half for
+                // the same client endpoint (a reconnect while the old half
+                // still waits out its peer timeout, posh#211): the newer one
+                // wins, or the client that just bootstrapped us is left with
+                // a port nobody serves.
+                if dead_or_previous_life
+                    || crate::session::socket_is_dead(&own_sock)
+                    || recorded.is_some_and(|owner| take_over_live_mux_owner(owner, &stem))
+                {
                     let _ = std::fs::remove_file(&own_sock);
                     std::fs::write(
                         own_pidfile.as_ref().expect("mux_pid implies pidfile"),
@@ -2088,6 +2097,67 @@ fn own_pid() -> i32 {
     unsafe { libc::getpid() }
 }
 
+/// How long a newer mux remote half waits for the older owner of its name to
+/// exit after SIGTERM (its Drop unlinks the socket and pid file, so we must
+/// not bind before it is gone).
+const MUX_TAKEOVER_WAIT_MS: u64 = 3_000;
+
+/// Whether a `/proc/<pid>/cmdline` (NUL-separated argv) is a
+/// `posh-server agent --client-id <client_id>` remote half: the only process
+/// a newer half may stop to take over the name.
+fn cmdline_names_mux_half(cmdline: &[u8], client_id: &str) -> bool {
+    let args: Vec<&[u8]> = cmdline.split(|b| *b == 0).collect();
+    args.iter().any(|a| *a == b"agent")
+        && args
+            .windows(2)
+            .any(|w| w[0] == b"--client-id" && w[1] == client_id.as_bytes())
+}
+
+/// Stops the live older owner of mux name `stem` (posh#211, posh#290) and
+/// waits for it to exit; true when the name is free to take. Only a process
+/// whose argv proves it is the remote half for the same client id is
+/// signalled, so a reused pid is never hit.
+fn take_over_live_mux_owner(owner: i32, stem: &str) -> bool {
+    let Some(client_id) = stem.strip_prefix("mux-") else {
+        return false;
+    };
+    // macOS gap (posh#214): no /proc; macOS would use proc_pidinfo /
+    // sysctl KERN_PROCARGS2 for the argv. Until then a live owner keeps the
+    // name there, as before.
+    let Ok(cmdline) = std::fs::read(format!("/proc/{owner}/cmdline")) else {
+        util::log_write(
+            "warn",
+            &format!("mux name {stem} held by live pid {owner}; cannot read its argv, not taking over"),
+        );
+        return false;
+    };
+    if !cmdline_names_mux_half(&cmdline, client_id) {
+        util::log_write(
+            "warn",
+            &format!("mux name {stem} held by live pid {owner}, which is not its remote half; not taking over"),
+        );
+        return false;
+    }
+    // SAFETY: kill(2) with a pid and a signal number touches no memory.
+    unsafe { libc::kill(owner, libc::SIGTERM) };
+    let deadline = crate::util::now_ms() + MUX_TAKEOVER_WAIT_MS;
+    while pid_alive(owner) {
+        if crate::util::now_ms() >= deadline {
+            util::log_write(
+                "warn",
+                &format!("mux name {stem}: older remote half pid {owner} did not exit within {MUX_TAKEOVER_WAIT_MS} ms"),
+            );
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    util::log_write(
+        "info",
+        &format!("mux name {stem} taken over from the older remote half pid {owner}"),
+    );
+    true
+}
+
 /// True if a process with `pid` still exists. `kill(pid, 0)` performs the
 /// permission/existence check without sending a signal; ESRCH means gone.
 pub(crate) fn pid_alive(pid: i32) -> bool {
@@ -2868,6 +2938,74 @@ mod tests {
         );
         assert!(successor.own_sock.exists());
         drop(successor);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn only_a_remote_half_for_the_same_client_id_is_recognised() {
+        let half = b"posh-server\0agent\0--client-id\0laptop.1a2b3c4d\0";
+        assert!(cmdline_names_mux_half(half, "laptop.1a2b3c4d"));
+        assert!(!cmdline_names_mux_half(half, "laptop"), "another id");
+        assert!(!cmdline_names_mux_half(b"posh-server\0new\0--client-id\0laptop\0", "laptop"), "not the agent verb");
+        assert!(!cmdline_names_mux_half(b"sleep\x0030\0", "laptop"), "an unrelated reused pid");
+    }
+
+    /// A live owner of a mux name, as a real process whose argv says it is
+    /// the remote half for `id`, holding the socket in this test process.
+    /// Returns the child and the listener that keeps the socket alive.
+    #[cfg(target_os = "linux")]
+    fn live_foreign_mux_owner(base: &Path, id: &str, argv_says_half: bool) -> (std::process::Child, UnixListener) {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = base.join("agent");
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+        let mut cmd = std::process::Command::new("/bin/sh");
+        // `; :` keeps sh from exec'ing sleep, so its argv stays sh's own.
+        cmd.args(["-c", "sleep 30; :", "sh"]);
+        if argv_says_half {
+            cmd.args(["agent", "--client-id", id]);
+        }
+        let child = cmd.spawn().unwrap();
+        let listener = UnixListener::bind(dir.join(format!("mux-{id}.sock"))).unwrap();
+        std::fs::write(dir.join(format!("mux-{id}.pid")), child.id().to_string()).unwrap();
+        (child, listener)
+    }
+
+    /// posh#290 / posh#211: a newer remote half for the same client id stops
+    /// the live older one and takes the name, instead of failing EADDRINUSE
+    /// after the client already holds its POSH CONNECT.
+    /// macOS gap (posh#214): the argv check reads /proc; Linux only.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_newer_remote_half_takes_the_name_from_a_live_older_one() {
+        let base = temp_base();
+        let (mut child, _old_listener) = live_foreign_mux_owner(&base, "laptop.0f0f0f0f", true);
+        let owner = child.id() as i32;
+        let reaper = std::thread::spawn(move || child.wait().unwrap());
+        let newer = AgentEndpoint::new_mux(&base, "laptop.0f0f0f0f").expect("the newer half takes the name");
+        let status = reaper.join().unwrap();
+        assert!(!status.success(), "the older half was stopped by a signal: {status:?}");
+        assert!(!pid_alive(owner), "the older half is gone");
+        assert_eq!(
+            endpoint_pid(&base.join("agent"), "mux-laptop.0f0f0f0f"),
+            Some(own_pid()),
+            "the name now records the newer half"
+        );
+        drop(newer);
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The takeover never signals a process that is not the remote half for
+    /// that id (a reused pid): the live owner keeps the name, as before.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_live_owner_that_is_not_a_remote_half_keeps_the_name() {
+        let base = temp_base();
+        let (mut child, _old_listener) = live_foreign_mux_owner(&base, "laptop.0e0e0e0e", false);
+        let owner = child.id() as i32;
+        assert!(AgentEndpoint::new_mux(&base, "laptop.0e0e0e0e").is_err(), "not taken over");
+        assert!(pid_alive(owner), "an unrelated process is never signalled");
+        child.kill().ok();
+        child.wait().ok();
         std::fs::remove_dir_all(&base).ok();
     }
 

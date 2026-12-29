@@ -120,7 +120,12 @@ non-interactive PATH.
 	*--client-id* _ID_ is required: it is the client-host identity the
 	election reports and the socket is named after, restricted to
 	letters, digits, dot, underscore, and dash (the client sends its
-	sanitized hostname, or _$POSH_CLIENT_ID_). *--channels* is implied
+	sanitized hostname, or _$POSH_CLIENT_ID_, plus a per-endpoint hash).
+	When a live older agent server for the same id still holds the
+	socket, the newer one stops it (only after checking from its argv
+	that it is an agent server for that id; Linux) and takes the name;
+	a failure to take it is written to _agent/mux-<id>.log_.
+	*--channels* is implied
 	— agent channels exist
 	only on the enveloped transport — and is tolerated on either side
 	of the verb so the client builds one uniform bootstrap tail.
