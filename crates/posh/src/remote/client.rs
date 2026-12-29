@@ -2104,7 +2104,10 @@ fn drive_client(
         let timeout = deadline.saturating_sub(now).min(1000) as i32;
 
         let mut fds = vec![
-            util::pollfd(STDIN, libc::POLLIN),
+            // Once winding down, stdin is not polled (fd -1): a hung-up tty
+            // is readable at EOF on every poll and would spin the loop for
+            // the whole shutdown grace (posh#283).
+            util::pollfd(if st.shutdown_requested { -1 } else { STDIN }, libc::POLLIN),
             util::pollfd(st.wire.raw_fd(), libc::POLLIN),
         ];
         // Poll the palette renderer's fds (its PTY + control socket) while it is
@@ -2205,9 +2208,9 @@ fn drive_client(
             let key_at = Instant::now();
             match util::read_fd(STDIN, &mut buf) {
                 Ok(0) => {
-                    // EOF on the local tty: ask the server to wind down.
-                    request_shutdown(st);
-                    send_now = true;
+                    if stdin_eof(st) {
+                        send_now = true;
+                    }
                 }
                 Ok(n) => {
                     if process_user_input(st, &buf[..n], key_at) {
@@ -2668,6 +2671,15 @@ fn show_pop_notice(st: &mut ClientState, notice: &crate::picker::PopNotice) -> b
     );
     st.initialized = false; // repaint to show the overlay
     true
+}
+
+/// EOF on the local tty: ask the server to wind down. True only for the
+/// first EOF; a hung-up tty keeps reading EOF, and a later one must not
+/// send again (posh#283) — the pending shutdown flag is resent on the RTO.
+fn stdin_eof(st: &mut ClientState) -> bool {
+    let first = !st.shutdown_requested;
+    request_shutdown(st);
+    first
 }
 
 fn request_shutdown(st: &mut ClientState) {
@@ -4398,6 +4410,19 @@ mod tests {
         assert!(token(&mut st, 29_999).is_some());
         assert_eq!(token(&mut st, 30_001), None, "10 s without a re-home");
         assert_eq!(st.notify.message(), "push shell: no answer from the session");
+    }
+
+    /// posh#283: a hung-up terminal reads EOF on every poll. Only the first
+    /// EOF may ask to send at once; resending the shutdown on every pass
+    /// sent one datagram per loop turn until the server's ack came back.
+    #[test]
+    fn stdin_eof_sends_once() {
+        let mut st = test_state(24, 80);
+        assert!(stdin_eof(&mut st), "the first EOF sends the shutdown at once");
+        assert!(st.shutdown_requested);
+        let at = st.shutdown_requested_at;
+        assert!(!stdin_eof(&mut st), "a repeated EOF does not send again");
+        assert_eq!(st.shutdown_requested_at, at, "nor restart the grace");
     }
 
     #[test]

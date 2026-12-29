@@ -101,7 +101,13 @@ Cold join, ssh leg against the rest (from the run's own timeline):
    to drain, so the `gone` column is the link full for the whole window,
    and the remote got the channel CLOSE 28 s late. Anything that follows
    on the link, a rejoin included, waits behind it. This is likely part of
-   what posh#250 reports as "joining is slow".
+   what posh#250 reports as "joining is slow". The cause was in the
+   viewer, not the endpoint: a hung-up terminal reads end-of-file on every
+   poll, and each one sent the shutdown again, once per loop pass until
+   the server's answer came back. Fixed with this record: only the first
+   end-of-file sends, and stdin is no longer polled while winding down.
+   Re-measured at 500 ms with the fix: 4 packets in the first 5 s after
+   the viewer left (about 1 370 before), 3 kB/min for the window.
 4. **The first full frame can wait 15 s after the session opens** (1 s /
    30 % row): the session was confirmed at 1.0 s and the client then held
    only empty frames for 15 s. Not root-caused here; it matches the
