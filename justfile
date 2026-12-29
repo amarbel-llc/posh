@@ -200,6 +200,51 @@ clean-build:
 update-nix:
     nix flake update
 
+# Replace third_party/snow with the released source of the Rust Noise library
+# `snow` at VERSION, unchanged, as crates.io serves it (posh#286, ruling
+# r-d86bbf: posh keeps its own small copy, with P-384 added). The download is
+# checked against the checksum crates.io's index publishes for that version,
+# and the version and checksum are written to third_party/snow/UPSTREAM.
+#
+# Taking a new upstream release (third_party/snow/POSH.md says it in full):
+# run this with the new version and commit the result alone, so the upstream
+# change can be read by itself; then put posh's own commit (P-384) back on
+# top, run the crate's tests, and read what upstream changed before adopting.
+# It overwrites third_party/snow, posh's change included: commit first.
+#
+# fetch a snow release from crates.io into third_party/snow, checksum-verified
+[group("maintenance")]
+update-snow version="0.10.3":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd '{{ justfile_directory() }}'
+    v='{{ version }}'
+    T="$(mktemp -d)"
+    trap 'rm -rf "$T"' EXIT
+    curl -fsSL "https://index.crates.io/sn/ow/snow" >"$T/index"
+    want="$(jq -r --arg v "$v" 'select(.vers == $v) | .cksum' "$T/index")"
+    if [ -z "$want" ]; then
+      echo "update-snow: crates.io's index has no snow $v" >&2
+      exit 1
+    fi
+    curl -fsSL "https://static.crates.io/crates/snow/snow-$v.crate" >"$T/snow.crate"
+    got="$(sha256sum "$T/snow.crate" | cut -d' ' -f1)"
+    if [ "$got" != "$want" ]; then
+      echo "update-snow: checksum mismatch for snow $v: index $want, download $got" >&2
+      exit 1
+    fi
+    mkdir -p "$T/x"
+    tar -xzf "$T/snow.crate" -C "$T/x"
+    keep=""
+    [ -f third_party/snow/POSH.md ] && keep="$T/POSH.md" && cp third_party/snow/POSH.md "$keep"
+    rm -rf third_party/snow
+    mkdir -p third_party
+    mv "$T/x/snow-$v" third_party/snow
+    [ -n "$keep" ] && cp "$keep" third_party/snow/POSH.md
+    printf 'crate = "snow"\nversion = "%s"\nsource = "https://static.crates.io/crates/snow/snow-%s.crate"\nsha256 = "%s"\n' \
+      "$v" "$v" "$got" >third_party/snow/UPSTREAM
+    echo "snow $v sha256 $got -> third_party/snow"
+
 # Register the version.env merge driver in this clone's git config so
 # .gitattributes' `merge=keep-higher-semver` resolves. Required once per clone
 # (the driver name lives in .git/config, which is not version-controlled and

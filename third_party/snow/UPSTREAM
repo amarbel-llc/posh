@@ -1,0 +1,4 @@
+crate = "snow"
+version = "0.10.3"
+source = "https://static.crates.io/crates/snow/snow-0.10.3.crate"
+sha256 = "9cdc2f454d9ede9afabf52b058a4b871c856df58efb1ffa8ea1e67e32c40c42f"

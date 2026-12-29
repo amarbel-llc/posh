@@ -1,0 +1,43 @@
+[tools]
+rust = "stable"
+"cargo:cargo-nextest" = "latest"
+"cargo:cargo-deny" = "latest"
+cargo-binstall = "latest"
+
+[env]
+CLIPPY_TOOLCHAIN = "1.100"
+
+[task_config]
+includes = ["tasks"]
+
+[tasks.build]
+description = "Build the project"
+run = "cargo build"
+
+[tasks.lint]
+description = "Run clippy"
+run = "cargo +$CLIPPY_TOOLCHAIN clippy --workspace --all-targets --features 'snow/hfs snow/use-pqcrypto-kyber1024 snow/use-p256 snow/use-xchacha20poly1305 snow/use-blake3 snow/risky-raw-split snow/vector-tests' -- -Dwarnings"
+
+[tasks.deny]
+description = "Check dependencies for advisories, licenses, bans, and sources"
+run = "cargo deny check"
+
+[tasks.fmt]
+description = "Format code"
+run = "cargo fmt"
+
+[tasks.fmt-check]
+description = "Check formatting without modifying files"
+run = "cargo fmt --check"
+
+[tasks.bench]
+description = "Run benchmarks"
+run = "cargo bench -p snow-benches"
+
+[tasks.check-nostd]
+description = "Build for a bare-metal target to catch std leaking in through dependencies"
+run = "cargo check -p snow --lib --target thumbv6m-none-eabi --no-default-features --features 'default-resolver use-curve25519 use-chacha20poly1305 use-xchacha20poly1305 use-aes-gcm use-blake2 use-sha2 use-blake3 use-p256'"
+
+[tasks.check]
+description = "Check all targets compile"
+run = "cargo check --workspace --all-targets --features 'snow/hfs snow/use-pqcrypto-kyber1024 snow/use-p256 snow/use-blake3 snow/use-xchacha20poly1305'"

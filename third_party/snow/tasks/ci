@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+
+#MISE description="Run what GitHub CI runs"
+set -Eeuo pipefail
+
+# Keep in sync with the matrix in .github/workflows/rust.yml.
+TOOLCHAINS=(1.87.0 stable beta nightly)
+
+mise run lint
+mise run deny
+mise run check-nostd
+for tc in "${TOOLCHAINS[@]}"; do
+    echo "=== test suite on $tc ==="
+    RUSTUP_TOOLCHAIN="$tc" "$(dirname "$0")/test"
+done
