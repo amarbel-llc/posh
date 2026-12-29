@@ -1,12 +1,12 @@
 ---
 status: proposed
 date: 2026-12-29
-promotion-criteria: "DESIGN ONLY (posh#281). Nothing here is built. To
-  `experimental`: the commit that lands the first step (Design B, step 1),
-  after the operator has ruled on 'Questions for the operator', after
-  piggy and papi have answered the points under 'What other repositories
-  must provide', and after a security review by a party that did not write
-  the handshake."
+promotion-criteria: "DESIGN ONLY (posh#281). Nothing here is built. The
+  operator chose Design N on P-384 (r-d86bbf, 2026-12-29). To
+  `experimental`: the commit that lands its first step (posh#285, on the
+  snow fork of posh#286), after piggy and papi have answered the points
+  under 'What other repositories must provide', and after a security
+  review by a party that did not write the handshake."
 ---
 
 # Start a session without ssh: trust from the operator's card, a handshake made for lossy links
@@ -921,6 +921,25 @@ them.
   root.
 
 ## Questions for the operator
+
+**Ruled 2026-12-29 15:45 UTC (r-d86bbf), option 1**, in his words:
+"Noise, the published handshake that WireGuard is built on, with the cards'
+P-384 keys. posh keeps its own small copy of the Rust library, because that
+library lacks P-384. and let's mark a held issue to track upstream for when
+p-384 and PQC properly lands, plus other issues since we've soft-forked, and
+file an issue on troupe for its prosody replacement to explore using noise
+for the initial handshake instead".
+
+So questions 1 to 3 are answered: Design N on P-384, posh carries the fork,
+and its first step is filed to be built (posh#285, on the fork of posh#286).
+posh#287 holds the tracking of upstream Noise and `snow`, and troupe#123 the
+exploration for troupe. Questions 4 to 6 (post-quantum, the intermediate's
+lifetime, default listening) are not ruled; they are settled when step 1
+reaches them. Before the ruling the operator sent the question back twice:
+r-c7b546 (the Noise, P-384 and XMPP findings below) and r-bb8b89 (full names
+instead of letters in the question).
+
+The questions as they were asked follow.
 
 After the operator's return (r-c7b546) the X25519 question is no longer in
 the way: Noise can run on P-384 in a small fork of `snow`.
