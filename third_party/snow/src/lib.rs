@@ -127,7 +127,8 @@ extern crate alloc;
 // Make sure the user is running a supported configuration.
 #[cfg(feature = "default-resolver")]
 #[cfg(any(
-    not(any(feature = "use-curve25519")),
+    // posh: P-256 or P-384 alone is a valid DH selection too.
+    not(any(feature = "use-curve25519", feature = "p256", feature = "p384")),
     not(any(
         feature = "use-aes-gcm",
         feature = "use-chacha20poly1305",
