@@ -1649,6 +1649,7 @@ fn cmd_ssh_session(
                     Err(e) => return Err(e),
                 }
             }
+            Err(e) if bootstrap_ssh_timed_out(&e) => return Err(bootstrap_timeout_error(&e, &dest)),
             Err(e) => warn_mux_fallback(&e),
         }
     }
@@ -2371,6 +2372,25 @@ fn keep_duration_label(ms: u64) -> String {
 fn mux_establish_failed(e: &Error) -> bool {
     let text = e.to_string();
     text.contains("before establishing") || text.contains("not established")
+}
+
+/// Whether an endpoint bootstrap failed because ssh gave up connecting (its
+/// ConnectTimeout, on the TCP connect or the banner exchange). ssh reports
+/// it only as text, which the bootstrap error carries as its stderr tail
+/// (`startup_failure`); "Operation timed out" is the macOS wording.
+fn bootstrap_ssh_timed_out(e: &Error) -> bool {
+    let text = e.to_string();
+    text.contains("Connection timed out") || text.contains("Operation timed out")
+}
+
+/// The final error for a timed-out endpoint bootstrap (posh#290): no second
+/// ssh, which would start the same handshake from zero, and the lever.
+fn bootstrap_timeout_error(e: &Error, dest: &str) -> Error {
+    Error::Msg(format!(
+        "{e}\nposh: the ssh to {dest} did not connect within POSH_MUX_CONNECT_TMOUT \
+         (default 60 s); not retrying with a second ssh. On a slow link raise it, \
+         for example POSH_MUX_CONNECT_TMOUT=180"
+    ))
 }
 
 /// The M2 fallback warning, durable for the soak (#156): greppable in the
@@ -3346,6 +3366,31 @@ mod tests {
         )));
         assert!(!mux_establish_failed(&Error::from("mux session closed: daemon exited")));
         assert!(!mux_establish_failed(&Error::from("Timed out waiting for server on UDP port 60001.")));
+    }
+
+    /// posh#290: an endpoint bootstrap whose ssh gave up on connecting is
+    /// final (a second ssh would start the same slow handshake from zero);
+    /// every other failure keeps the per-invocation fallback.
+    #[test]
+    fn a_bootstrap_ssh_connect_timeout_is_final_and_names_its_lever() {
+        let banner = Error::from(
+            "did not find posh server startup message (is posh-server on the server's \
+             non-interactive PATH?); ssh: Connection timed out during banner exchange",
+        );
+        let tcp = Error::from("did not find posh server startup message; ssh: ssh: connect to host box port 22: Connection timed out");
+        let mac = Error::from("did not find posh server startup message; ssh: ssh: connect to host box port 22: Operation timed out");
+        for e in [&banner, &tcp, &mac] {
+            assert!(bootstrap_ssh_timed_out(e), "{e}");
+            let final_err = bootstrap_timeout_error(e, "box").to_string();
+            assert!(final_err.contains("POSH_MUX_CONNECT_TMOUT"), "{final_err}");
+            assert!(final_err.contains("box"), "{final_err}");
+        }
+        let auth = Error::from("did not find posh server startup message; ssh: me@box: Permission denied (publickey).");
+        let refused = Error::from("did not find posh server startup message; ssh: ssh: connect to host box port 22: Connection refused");
+        let first_frame = Error::from("mux session not established within 15s (mux daemon reconnecting?)");
+        for e in [&auth, &refused, &first_frame] {
+            assert!(!bootstrap_ssh_timed_out(e), "{e}");
+        }
     }
 
     #[test]

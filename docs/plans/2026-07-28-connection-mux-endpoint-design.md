@@ -201,7 +201,8 @@ new tags in the mux socket's own tag space:
   the ssh bootstrap and holds the connection. Invocations proceed against
   their own connections (M1) as today, minus agent forwarding.
 - Linger: after the last `MuxSessionRef` drops, the endpoint keeps the
-  connection `POSH_MUX_PERSIST` (default 60 s — decided 2026-07-28) for
+  connection `POSH_MUX_PERSIST` (default 60 s — decided 2026-07-28; one hour
+  since the operator's ruling r-0a05fb on posh#291, 2026-12-29) for
   fast re-attach, with agent
   service OFF during the window (the FDR 0014 M1 policy). Then it closes the
   connection and exits. `POSH_MUX_PERSIST=0` disables lingering.
@@ -268,7 +269,9 @@ new tags in the mux socket's own tag space:
 1. RESOLVED 2026-07-28: M1's agent-only remote process is a new
    `posh-server agent` subcommand — no PTY, no relay, no session; different
    enough to name, and it keeps `new`'s spawn-a-shell contract unconditional.
-2. RESOLVED 2026-07-28: `POSH_MUX_PERSIST` defaults to 60 s
+2. SUPERSEDED 2026-12-29 by ruling r-0a05fb (posh#291): the default is one
+   hour, raised before rekey (#145) for very lossy links, knowingly.
+   Originally RESOLVED 2026-07-28: `POSH_MUX_PERSIST` defaults to 60 s
    (ControlMaster-ish); the agent gate covers the sensitive surface during
    linger, and the window stays conservative until rekey (#145) lands.
 3. Does `posh list`/diagnostics enumerate mux endpoints? (FDR 0007's dump

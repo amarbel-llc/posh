@@ -780,8 +780,11 @@ _POSH_CLIENT_ID_
 
 _POSH_MUX_PERSIST_
 	Seconds the mux endpoint's connection lingers after the last local
-	invocation for its destination exits (default *60*; *0* = exit
-	immediately when the last invocation ends, with no linger at all).
+	invocation for its destination exits (default *3600*, one hour, since
+	posh#291; it was *60*; *0* = exit immediately when the last
+	invocation ends, with no linger at all). The connection keeps one key
+	for its whole life until rekey (posh#145) exists; set a shorter value
+	to keep less.
 	Seconds, like the other timeout knobs
 	(_POSH_SERVER_NETWORK_TMOUT_). Agent service is off while
 	lingering — the linger keeps only the connection warm for the next
@@ -789,6 +792,18 @@ _POSH_MUX_PERSIST_
 	freshly spawned endpoint always waits a short spawn grace for its
 	first invocation to register, even at *0*. While an *agent keep*
 	lasts there is no linger; it starts when the keep ends.
+
+_POSH_MUX_CONNECT_TMOUT_
+	Seconds the mux endpoint's bootstrap ssh may take to connect, passed
+	as its _ConnectTimeout_ (default *60*; *0* passes none, so ssh's own
+	limit applies). It covers the TCP connect and ssh's banner exchange,
+	which on a very lossy link can take longer than the old 10 s bound.
+	When a foreground attach's endpoint bootstrap fails on this timeout,
+	posh does not start a second, per-invocation ssh (it would repeat the
+	same slow handshake from zero); it reports the timeout and this
+	variable. Other bootstrap failures still fall back. The cost of a
+	longer bound: a host that never answers holds every invocation to it
+	for that long, since the endpoint is shared. posh#290.
 
 _POSH_SSH_SHARE_
 	Share one ssh login between the control ssh connections of one

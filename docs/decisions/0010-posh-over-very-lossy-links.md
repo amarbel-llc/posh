@@ -91,7 +91,16 @@ Cold join, ssh leg against the rest (from the run's own timeline):
 2. **The endpoint's `ConnectTimeout=10` turns a slow ssh into two.** The
    mux endpoint's bootstrap ssh gives up at 10 s of TCP connect; posh then
    falls back to a per-invocation ssh without that bound, which starts the
-   whole handshake again from zero (2 s rows).
+   whole handshake again from zero (2 s rows). *Fixed by posh#290:* the
+   bound is now 60 s (`POSH_MUX_CONNECT_TMOUT`, `0` for none), and a
+   bootstrap ssh that still times out is final, with an error that names
+   the lever, instead of a second ssh. Re-measured at 2 s / 30 % / 50 kbit
+   with `ssh=real` (one run): the ONE bootstrap ssh finished at 73.1 s,
+   the session was confirmed 2.1 s later after 4 OPEN sends, and the join
+   took 76.4 s; before, the same point never joined (the fallback ssh
+   failed at 138 s). Key to echo 2.3 s; idle 9.7 kB/min, active
+   37.6 kB/min, after the viewer left 6.0 kB/min. A 73 s join is still
+   the ssh leg; posh#285 (a start without ssh) is the remedy for that.
 3. **A viewer exit floods a slow link (filed as posh#283).** After the
    viewer leaves, the local mux endpoint sends a burst of 103-byte
    datagrams that grows with the round trip: 242 at 100 ms, about 1 370
@@ -180,7 +189,8 @@ What ssh gives a posh start today, and what each option puts in its place:
 
 **A. Keep ssh, need it rarely (cheap).** The warm path, a lingering mux
 endpoint, already joins without ssh. Make it linger: a longer
-`POSH_MUX_PERSIST` (60 s today) on a host flagged as on a bad link, or
+`POSH_MUX_PERSIST` (60 s then; one hour for every host since the
+operator's ruling r-0a05fb on posh#291, 2026-12-29) on a host flagged as on a bad link, or
 always while the operator's client host is up, and a longer
 `ControlPersist` for the shared master. Fix #211 so that a lingering
 endpoint is actually reused. Drop the `ConnectTimeout=10` fallback loop

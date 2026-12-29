@@ -176,10 +176,12 @@ fn mux_dir_at(base: &Path) -> Result<PathBuf> {
 // (`now: u64` ms), so ref/unref/linger transitions are unit-tested without a
 // daemon, a socket, or a clock.
 
-/// Default linger after the last session unref (design doc "Lifecycle",
-/// decided 2026-07-28): 60 s, ControlMaster-ish, conservative until rekey
-/// (posh#145) lands.
-pub const DEFAULT_LINGER_MS: u64 = 60_000;
+/// Default linger after the last session unref: 1 h, by the operator's
+/// ruling r-0a05fb on posh#291 (2026-12-29), so a new window on a very lossy
+/// link rides the running endpoint instead of paying a fresh ssh. It was
+/// 60 s (design doc "Lifecycle", 2026-07-28) to stay conservative until
+/// rekey (posh#145); the ruling raises it before rekey, knowingly.
+pub const DEFAULT_LINGER_MS: u64 = 3_600_000;
 
 /// The spawn grace: the orphan deadline armed at construction is at least
 /// this long, independent of the linger window. `POSH_MUX_PERSIST=0` means
@@ -191,7 +193,7 @@ pub const SPAWN_GRACE_MS: u64 = 5_000;
 
 /// `POSH_MUX_PERSIST` in SECONDS (the `POSH_SERVER_*_TMOUT` / ssh
 /// ControlPersist convention), converted to the internal ms clock. `0`
-/// disables lingering; unset/unparsable falls back to the 60 s default.
+/// disables lingering; unset/unparsable falls back to the 1 h default.
 pub fn linger_ms_from_env() -> u64 {
     parse_linger_ms(std::env::var("POSH_MUX_PERSIST").ok().as_deref())
 }
@@ -1579,7 +1581,22 @@ fn socket_becomes_live(path: &Path) -> bool {
 /// behind it for the hang's duration (pre-M1 a hang cost only its own
 /// invocation); on the resulting bootstrap error the daemon exits and
 /// unlinks its socket, so the next invocation's bind reclaims the key.
-const MUX_BOOTSTRAP_CONNECT_TIMEOUT_SECS: u32 = 10;
+/// 60 s (posh#290; 10 s before): on a very lossy link ssh's TCP connect and
+/// banner exchange alone outlast 10 s, and a killed bootstrap used to be
+/// followed by a second ssh from zero. The cost: a hung destination holds
+/// invocations to that host up to 60 s.
+const MUX_BOOTSTRAP_CONNECT_TIMEOUT_DEFAULT_SECS: u32 = 60;
+
+/// `POSH_MUX_CONNECT_TMOUT` in seconds: the bootstrap ssh's ConnectTimeout.
+/// Unset or unparsable is the default; `0` passes no ConnectTimeout at all
+/// (ssh's own, which can be the system's TCP timeout).
+fn mux_connect_timeout_secs_from(value: Option<&str>) -> Option<u32> {
+    match value.and_then(|v| v.trim().parse::<u32>().ok()) {
+        Some(0) => None,
+        Some(secs) => Some(secs),
+        None => Some(MUX_BOOTSTRAP_CONNECT_TIMEOUT_DEFAULT_SECS),
+    }
+}
 
 /// The mux daemon's bootstrap [`SshOptions`](crate::remote::sshwrap::SshOptions):
 /// no posh `-A` (the agent verb IS forwarding) and an explicit real-ssh `-a`
@@ -1597,7 +1614,9 @@ fn mux_ssh_options(
         agent_source: None, // the agent verb IS forwarding; no -A
         real_ssh_agent_forward: Some(false), // -a: no sshd-forwarded competitor
         channels: true, // RFC 0011 §6: selected on the bootstrap invocation
-        connect_timeout_secs: Some(MUX_BOOTSTRAP_CONNECT_TIMEOUT_SECS),
+        connect_timeout_secs: mux_connect_timeout_secs_from(
+            std::env::var("POSH_MUX_CONNECT_TMOUT").ok().as_deref(),
+        ),
         control_path: None, // a reconnect never rides a possibly-stale master
         agent_export: false, // no session here to export into
     }
@@ -1636,7 +1655,7 @@ fn seed_ssh_options(
 /// → key decode → connected UDP socket. Factored from [`run_daemon`] so
 /// [`mux_loop`] can re-run it after a dead-wire verdict; tests inject their
 /// own closure (an in-process fake peer) at the same seam. Each attempt is
-/// bounded by the ssh [`MUX_BOOTSTRAP_CONNECT_TIMEOUT_SECS`].
+/// bounded by the ssh ConnectTimeout ([`mux_connect_timeout_secs_from`]).
 fn establish_wire(dest: &str, family: Family, port_range: Option<String>) -> Result<Connection> {
     let tail = agent_tail(dest, family, port_range.as_deref());
     let opts = mux_ssh_options(family, port_range);
@@ -5088,6 +5107,7 @@ mod tests {
         // POSH_MUX_PERSIST is seconds (the POSH_SERVER_*_TMOUT / ssh
         // ControlPersist convention); internal time is ms. Tested via the pure
         // predicate, never the process environment.
+        assert_eq!(DEFAULT_LINGER_MS, 3_600_000, "1 h, ruling r-0a05fb (posh#291)");
         assert_eq!(parse_linger_ms(None), DEFAULT_LINGER_MS);
         assert_eq!(parse_linger_ms(Some("")), DEFAULT_LINGER_MS);
         assert_eq!(parse_linger_ms(Some("junk")), DEFAULT_LINGER_MS);
@@ -6599,6 +6619,18 @@ mod tests {
         let mut obs = ipc_observer(&mux_socket_path_in(&dir, "reattach"));
         wait_status_contains(&mut obs, "session_channels=1 ");
 
+        // posh#211's untested theory: a NEW session opened after the wire
+        // was rebuilt goes unanswered (the recorded endpoint was connected,
+        // cuts=1, session_channels=0). Open a second window on the same
+        // endpoint now, on the reconnected wire, and expect its first frame.
+        let h2 = ensure_mux_conn(&dir, "reattach", &mut spawn, timeout).unwrap();
+        let mut t2 = h2.open_session("default/y").unwrap();
+        t2.send_msg(&input);
+        let f2 = next_frame(&mut t2, 300);
+        assert_eq!(f2.frame_num, 301, "a session opened after the reconnect is answered");
+        wait_status_contains(&mut obs, "session_channels=2 ");
+        drop(t2);
+
         drop(obs);
         drop(t);
         daemon.join().unwrap();
@@ -7400,14 +7432,14 @@ mod tests {
         let opts = mux_ssh_options(Family::Auto, None);
         assert_eq!(
             crate::remote::sshwrap::ssh_args(&opts),
-            vec!["-a", "-o", "ConnectTimeout=10"]
+            vec!["-a", "-o", "ConnectTimeout=60"]
         );
         // Family still rides ahead of the agent flag and timeout, as in the
         // session path.
         let opts = mux_ssh_options(Family::Inet, Some("60000:61000".to_string()));
         assert_eq!(
             crate::remote::sshwrap::ssh_args(&opts),
-            vec!["-4", "-a", "-o", "ConnectTimeout=10"]
+            vec!["-4", "-a", "-o", "ConnectTimeout=60"]
         );
         assert!(opts.channels, "agent channels exist only enveloped");
         assert_eq!(opts.agent_source, None, "the agent verb IS forwarding; no -A");
@@ -7415,6 +7447,17 @@ mod tests {
         // A detached (re)establish never rides a shared master: a reconnect
         // usually follows a network change that may have stranded it.
         assert_eq!(opts.control_path, None);
+    }
+
+    /// posh#290: the bootstrap bound is 60 s unless POSH_MUX_CONNECT_TMOUT
+    /// says otherwise; 0 passes none at all.
+    #[test]
+    fn mux_connect_timeout_env_defaults_to_60_and_0_means_none() {
+        assert_eq!(mux_connect_timeout_secs_from(None), Some(60));
+        assert_eq!(mux_connect_timeout_secs_from(Some("180")), Some(180));
+        assert_eq!(mux_connect_timeout_secs_from(Some(" 30 ")), Some(30));
+        assert_eq!(mux_connect_timeout_secs_from(Some("0")), None, "0: ssh's own timeout");
+        assert_eq!(mux_connect_timeout_secs_from(Some("soon")), Some(60), "unparsable: default");
     }
 
     #[test]
@@ -7431,7 +7474,7 @@ mod tests {
             vec![
                 "-a",
                 "-o",
-                "ConnectTimeout=10",
+                "ConnectTimeout=60",
                 "-o",
                 "ControlMaster=auto",
                 "-o",

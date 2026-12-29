@@ -129,7 +129,8 @@ not yet structural. The M1 serviceability policy RFC 0011 §5 delegated here is 
 force: agent channels are serviced iff a local session ref is held
 (client-side enforcement — the side whose agent is exposed); unref-to-zero
 FAILs new opens and closes open channels; the connection lingers
-`POSH_MUX_PERSIST` seconds (default 60, 0 = none) with agent service off.
+`POSH_MUX_PERSIST` seconds (default 3600 since posh#291, ruling r-0a05fb,
+2026-12-29; 60 before; 0 = none) with agent service off.
 Exposure is identical to today's. The promotion-criteria E2E passes (see
 frontmatter). `POSH_MUX` is DEFAULT-ON since the 2026-08-04 promotion:
 `POSH_MUX=0` (or `false`/`off`/`no`) opts an invocation out, restoring
@@ -415,7 +416,8 @@ self-heal is pending a live capture of the third line in the wild.
 
 The 2026-08-04 decision makes the agent disappear from a host a minute after
 the last window to it closes: agent service goes off the instant the last
-session ref drops, the client endpoint lingers `POSH_MUX_PERSIST` (60 s) and
+session ref drops, the client endpoint lingers `POSH_MUX_PERSIST` (60 s then;
+one hour since posh#291, with agent service still off throughout) and
 exits, and the host's peer exits after its own 60 s of silence, leaving
 `agent/sock` pointing at a socket nobody listens on (deliberately — the next
 connect rebinds the same name). Work that goes on on the host after the
