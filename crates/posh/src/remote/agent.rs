@@ -2965,6 +2965,14 @@ mod tests {
             cmd.args(["agent", "--client-id", id]);
         }
         let child = cmd.spawn().unwrap();
+        // Until the child has exec'd, /proc shows the test binary's argv; a
+        // takeover probed in that window would rightly refuse it.
+        let cmdline = format!("/proc/{}/cmdline", child.id());
+        let deadline = crate::util::now_ms() + 5_000;
+        while !std::fs::read(&cmdline).is_ok_and(|c| c.starts_with(b"/bin/sh\0")) {
+            assert!(crate::util::now_ms() < deadline, "the stand-in owner never exec'd");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
         let listener = UnixListener::bind(dir.join(format!("mux-{id}.sock"))).unwrap();
         std::fs::write(dir.join(format!("mux-{id}.pid")), child.id().to_string()).unwrap();
         (child, listener)
