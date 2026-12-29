@@ -42,6 +42,30 @@ commit> <change commit> -- third_party/snow` is the whole change.
 - `Cargo.toml` (the file cargo reads) and `Cargo.toml.orig` both carry the
   feature and the dependency.
 
+### Why x-only, under the name P384
+
+snow 0.10.3's own `P256` uses 65-byte uncompressed SEC1 keys; posh's `P384`
+uses 48-byte x-coordinate keys. Both the Noise project's "MLKEM for Noise"
+document (P384 and P521 "as per RFC 6090 (x-coordinate only, big-endian,
+giving public keys and DH outputs of 48 and 66 bytes, respectively)") and
+snow's main branch (its `P521`, citing that document) use x-only, so a later
+upstream `P384` is expected to mean the same wire format. posh#287 checks it
+when upstream releases one.
+
+### What the copy does not do
+
+- **Feature unification.** As a workspace member, snow is also built with
+  its default features (25519, ChaChaPoly, BLAKE2), and cargo unifies them
+  into posh's build. "P-384 only" is then held by the protocol name posh
+  passes (`Noise_IK_P384_AESGCM_SHA512`), not by the build alone.
+- **Private keys loaded with `set`.** `set` derives the public key with an
+  `unwrap`, so a zero or out-of-range scalar panics, as upstream's `P256`
+  does. posh checks a key it loads (the host's static key) before handing it
+  to snow.
+- **Zeroization.** Neither upstream's DH types nor `P384` wipe a private key
+  when dropped; ephemeral keys stay in freed memory until reused. FDR 0026's
+  forward secrecy assumes they are erased: posh#285 wraps or wipes them.
+
 Nothing else of the release changes: no reformatting (conformist leaves
 `third_party/` alone), no change to upstream's tests.
 

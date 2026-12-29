@@ -1045,6 +1045,35 @@ With this, N needs no state machine of posh's own, and the recommendation is
 N, if the operator allows X25519 on its own (r-4106b7 accepts it only inside a
 hybrid).
 
+### A fifth reading: posh's copy of snow (posh#286)
+
+posh/kind-pine read the P-384 change to `snow` (commits `1ac439ac`,
+`e8599d01`, `f9c4d632`) on 2026-12-29, without running it:
+
+1. **The gate's clippy covers upstream code** now that `snow` is a workspace
+   member, with its pedantic lints made errors by `-D warnings`. Checked by
+   one clippy run before the merge; the answer is recorded in posh#286.
+2. **Build closure:** `snow`'s dev and build dependencies and its test
+   vectors enter the lock and the hermetic build, and its tests run in every
+   gate (at opt-level 0: its own test profile is ignored in a member).
+3. **Feature unification** gives posh's binary `snow`'s default curves too;
+   "P-384 only" is held by the protocol name. Recorded in
+   `third_party/snow/POSH.md`.
+4. **The name P384 with x-only keys** could clash with a later upstream P384
+   of another encoding. Both the Noise working document and `snow` main's
+   P-521 use x-only; recorded in `POSH.md`, and posh#287 checks it.
+5. **Decode:** nothing accepted that should not be (wrong length, x ≥ p, off
+   the curve; the identity has no x-only form; cofactor 1).
+6. **`generate`** never yields a bad scalar; `set` panics on one, as
+   upstream's `P256` does, so posh must check a loaded host key first.
+7. **The `HandshakeState::dh` line** changes no other curve; it is the only
+   call site (checked: `rg '\.dh\('`).
+8. **Zeroization:** no DH type wipes its private key when dropped, which
+   Design N's forward secrecy assumes. posh#285 must erase the ephemerals.
+9. The first commit also carries the `update-snow` recipe and conformist's
+   exclude, not upstream code only.
+10. The supply-chain check would catch a second, published `snow`.
+
 ## References
 
 - ADR 0010 (posh over a very lossy link), posh#282, posh#250, posh#211.
