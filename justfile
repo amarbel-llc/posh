@@ -1041,6 +1041,221 @@ debug-netem-picker rtt_ms="300" loss_pct="0" share="1" runs="2" login_rtts="8" s
       PAL="$root/result-posh-palette/bin/posh-palette" \
       unshare --user --map-root-user --net --pid --fork --mount-proc bash "$T/inner.sh"
 
+# Measure posh over a very lossy, slow, thin link (posh#282): join time,
+# key-to-echo time, and bytes on the wire per minute, under the same isolation
+# as debug-netem-connect (private user+net+pid namespace, netem only on its own
+# lo, refused unless `ip -o link` shows lo alone; the host's interfaces are
+# never touched). netem gets `delay rtt_ms/2` (each packet crosses lo once, so
+# the round trip is rtt_ms), `loss loss_pct%` per packet, and `rate rate_kbit`
+# (0 = unlimited) — ONE queue for both directions, so the rate is shared, like
+# a half-duplex radio link.
+#
+# ssh=real runs a REAL OpenSSH server inside the namespace (a throwaway host
+# key and user key in the temp dir, no agent, no ~/.ssh read), so the bootstrap
+# ssh legs pay their real TCP cost on the impaired link. The namespace's sshd
+# runs as the invoking user in a nested user namespace (sshd refuses to run as
+# a root it cannot drop). ssh=stub runs the remote command locally instead
+# (posh's own cost only, as in debug-netem-connect).
+#
+# One cold join per run (fresh POSH_DIR, default mux path), then:
+#   echo:   `echo_n` times, type `echo $((7000+i))` + Enter and time until the
+#           pane shows a line that is exactly 700i (server output, which local
+#           echo prediction cannot fake);
+#   idle:   bytes through the qdisc over window_s seconds with a still screen;
+#   active: bytes over window_s seconds while the session prints the time
+#           once a second (a screen that changes every second).
+# Bytes are the qdisc's offered traffic (Sent + dropped, both directions, ssh
+# included during the join), scaled to a minute. tmout sets POSH_CONNECT_TMOUT
+# (empty = posh's default). The last line of each run starts RESULT and is the
+# row the posh#282 record tabulates; above it, the cold join's debug-log
+# timeline as +ms from the start, which names the phase that stalls.
+#
+# measure join / key-to-echo / bytes-per-minute on an emulated lossy link (posh#282)
+[group("explore")]
+explore-lossy-link rtt_ms="1000" loss_pct="30" rate_kbit="50" ssh="real" runs="1" echo_n="5" window_s="60" tmout="" join_max_s="300" build="1":
+    #!/usr/bin/env bash
+    set -uo pipefail
+    root="{{ justfile_directory() }}"
+    # build=0 reuses target/debug/posh (no nix evaluation: for a host whose
+    # memory is held by another gate)
+    if [ '{{ build }}' = 1 ]; then nix develop --command cargo build -q -p posh || exit 1; fi
+    [ -x "$root/target/debug/posh" ] || { echo "no target/debug/posh: run once with build=1"; exit 1; }
+    real_ssh="$(command -v ssh)"; real_sshd="$(command -v sshd)"
+    T="$(mktemp -d /tmp/posh-lossy.XXXXXX)"
+    trap 'rm -rf "$T"' EXIT
+    mkdir -p "$T/bin"
+    ln -sfn "$root/target/debug/posh" "$T/bin/posh"
+    ln -sfn "$root/target/debug/posh" "$T/bin/posh-server"
+    ln -sfn "$root/target/debug/posh" "$T/ph"
+    printf '#!/bin/sh\necho READY_MARK\nexec /bin/sh\n' >"$T/bin/marksh"
+    if [ '{{ ssh }}' = real ]; then
+      ssh-keygen -q -t ed25519 -N '' -f "$T/hostkey" && ssh-keygen -q -t ed25519 -N '' -f "$T/userkey" || exit 1
+      cp "$T/userkey.pub" "$T/authorized_keys"
+      {
+        echo '#!/bin/sh'
+        # the server side's own socket dir, never the host's default one
+        # (unix sockets cross network namespaces)
+        echo "export PATH='$T/bin':\"\$PATH\" SHELL='$T/bin/marksh' POSH_DIR='$T/remote' XDG_RUNTIME_DIR='$T' TMPDIR='$T'"
+        echo 'unset SSH_CONNECTION SSH_CLIENT SSH_TTY'
+        echo 'eval "$SSH_ORIGINAL_COMMAND"'
+      } >"$T/remote-wrap"
+      cat >"$T/sshd_config" <<EOF
+    ListenAddress 127.0.0.1:2222
+    HostKey $T/hostkey
+    AuthorizedKeysFile $T/authorized_keys
+    PidFile none
+    StrictModes no
+    UsePAM no
+    PasswordAuthentication no
+    KbdInteractiveAuthentication no
+    PubkeyAuthentication yes
+    ForceCommand $T/remote-wrap
+    PrintMotd no
+    EOF
+      cat >"$T/ssh_config" <<EOF
+    Host *
+      Port 2222
+      IdentityFile $T/userkey
+      IdentitiesOnly yes
+      IdentityAgent none
+      UserKnownHostsFile $T/known_hosts
+      StrictHostKeyChecking accept-new
+      LogLevel ERROR
+    EOF
+      {
+        echo '#!/bin/sh'
+        echo 'echo "$(date +%s%3N) ssh start: $*" | cut -c1-160 >>"$LOSSY_T/ssh.log"'
+        echo "'$real_ssh' -F '$T/ssh_config' \"\$@\"; rc=\$?"
+        echo 'echo "$(date +%s%3N) ssh end rc=$rc" >>"$LOSSY_T/ssh.log"'
+        echo 'exit $rc'
+      } >"$T/bin/ssh"
+    else
+      {
+        echo '#!/bin/sh'
+        echo 'if [ "$1" = "-G" ]; then echo "hostname $3"; exit 0; fi'
+        echo 'for last; do :; done'
+        echo 'echo "$(date +%s%3N) ssh-stub start" >>"$LOSSY_T/ssh.log"'
+        echo '( export POSH_DIR="$LOSSY_T/remote"; eval "$last" ); rc=$?'
+        echo 'echo "$(date +%s%3N) ssh-stub end rc=$rc" >>"$LOSSY_T/ssh.log"'
+        echo 'exit $rc'
+      } >"$T/bin/ssh"
+    fi
+    chmod +x "$T/bin/ssh" "$T/bin/marksh" "$T/remote-wrap" 2>/dev/null
+    cat >"$T/measure.sh" <<'MEASURE'
+    set -uo pipefail
+    T="$LOSSY_T"
+    if [ "$SSHMODE" = real ]; then
+      "$REAL_SSHD" -D -e -f "$T/sshd_config" 2>"$T/sshd.log" &
+      sleep 0.5
+    fi
+    export TMUX_TMPDIR="$T"
+    TM=(tmux -L posh-lossy)
+    offered() { # Sent bytes + dropped packets of the netem qdisc on lo
+      tc -s qdisc show dev lo | awk '/Sent/ {b=$2; p=$4; d=$7; gsub(/[^0-9]/,"",d); print b, p, d; exit}'
+    }
+    rel() { awk -v t0="$1" '{ts=$1; gsub(/[^0-9]/,"",ts); if (ts=="") next; $1=""; printf "  +%7d ms %s\n", ts - t0, $0}'; }
+    scr() { "${TM[@]}" capture-pane -p -J -S -200 -t s 2>/dev/null; }
+    tmo=""; [ -n "$TMOUT_S" ] && tmo="POSH_CONNECT_TMOUT='$TMOUT_S'"
+    for r in $(seq 1 "$RUNS"); do
+      d="$T/r$r"; mkdir -p "$d"; chmod 700 "$d"; : >"$T/ssh.log"
+      "${TM[@]}" kill-server 2>/dev/null
+      read -r b0 p0 x0 < <(offered)
+      t0="$(date +%s%3N)"
+      "${TM[@]}" new-session -d -s s -x 100 -y 30 \
+        "env -u POSH_SESSION -u POSH_KEY -u TMUX -u SSH_CONNECTION -u SSH_CLIENT -u SSH_TTY -u SSH_AUTH_SOCK PATH='$T/bin':\"\$PATH\" SHELL='$T/bin/marksh' \
+          POSH_DIR='$d' POSH_GROUP=default $tmo POSH_DEBUG_LOG='$d/posh.log' LOSSY_T='$T' '$T/ph' 127.0.0.1:bench 2>'$d/stderr.log'; \
+          echo PH_EXITED_\$?; sleep 3600"
+      t1=""
+      while :; do
+        now="$(date +%s%3N)"; s="$(scr)"
+        if grep -q READY_MARK <<<"$s"; then t1="$now"; break; fi
+        grep -q PH_EXITED_ <<<"$s" && break
+        [ $((now - t0)) -gt $((JOIN_MAX * 1000)) ] && break
+        sleep 0.05
+      done
+      read -r b1 p1 x1 < <(offered)
+      join_ms="none"; [ -n "$t1" ] && join_ms=$((t1 - t0))
+      echo "== run$r: join ${join_ms} ms; join traffic $((b1 - b0)) B sent, $((p1 - p0)) pkt sent, $((x1 - x0)) pkt dropped"
+      cat "$T/ssh.log" "$d/posh.log" "$d"/mux/*.log 2>/dev/null | sed 's/^\[\([0-9]*\)\]/\1/' | sort -s -n -k1,1 | rel "$t0" | grep -v 'agent service' | cut -c1-170 | head -n 40
+      [ -s "$d/stderr.log" ] && grep -v '^$' "$d/stderr.log" | sed 's/^/  stderr: /' | cut -c1-200 | head -n 10
+      echos=""; idle_bpm="na"; active_bpm="na"
+      if [ -n "$t1" ]; then
+        for i in $(seq 1 "$ECHO_N"); do
+          m=$((7000 + i)); te0="$(date +%s%3N)"; te=""
+          "${TM[@]}" send-keys -t s -l "echo \$(($m))"; "${TM[@]}" send-keys -t s Enter
+          while :; do
+            now="$(date +%s%3N)"
+            if scr | grep -qx "$m"; then te=$((now - te0)); break; fi
+            [ $((now - te0)) -gt 120000 ] && break
+            sleep 0.05
+          done
+          echos="$echos ${te:-none}"
+        done
+        read -r b2 p2 x2 < <(offered); sleep "$WINDOW"; read -r b3 p3 x3 < <(offered)
+        idle_bpm=$(( (b3 - b2) * 60 / WINDOW ))
+        "${TM[@]}" send-keys -t s -l 'while :; do date +%T; sleep 1; done'; "${TM[@]}" send-keys -t s Enter
+        read -r b4 p4 x4 < <(offered); sleep "$WINDOW"; read -r b5 p5 x5 < <(offered)
+        active_bpm=$(( (b5 - b4) * 60 / WINDOW ))
+        echo "  idle: $(( (p3 - p2) * 60 / WINDOW )) pkt/min sent, $(( (x3 - x2) * 60 / WINDOW )) dropped; active: $(( (p5 - p4) * 60 / WINDOW )) pkt/min sent, $(( (x5 - x4) * 60 / WINDOW )) dropped"
+        "${TM[@]}" send-keys -t s C-c
+        sleep 3
+      fi
+      echo "  screen (last 6 lines):"; scr | grep -v '^$' | tail -n 6 | sed 's/^/  | /'
+      # the viewer leaves; the session, the endpoint and the server stay
+      "${TM[@]}" kill-server 2>/dev/null
+      tg="$(date +%s%3N)"; echo "r$r $tg gone-start" >>"$T/marks"
+      read -r b6 p6 x6 < <(offered); sleep "$WINDOW"; read -r b7 p7 x7 < <(offered)
+      echo "r$r $(date +%s%3N) gone-end" >>"$T/marks"
+      gone_bpm=$(( (b7 - b6) * 60 / WINDOW ))
+      echo "  after the viewer left: $(( (p7 - p6) * 60 / WINDOW )) pkt/min sent, $(( (x7 - x6) * 60 / WINDOW )) dropped; posh log lines of that window:"
+      cat "$d/posh.log" "$d"/mux/*.log "$T"/remote/*.log "$T"/remote/*/*.log 2>/dev/null | sed 's/^\[\([0-9]*\)\]/\1/' | sort -s -n -k1,1 \
+        | awk -v a="$tg" '{ts=$1; gsub(/[^0-9]/,"",ts); if (ts != "" && ts >= a) print}' | rel "$tg" | grep -v '\[stats\]' | cut -c1-170 | head -n 25
+      echo "RESULT rtt_ms=$RTT loss_pct=$LOSS rate_kbit=$RATE ssh=$SSHMODE run=$r join_ms=$join_ms echo_ms=[${echos# }] idle_B_per_min=$idle_bpm active_B_per_min=$active_bpm viewer_gone_B_per_min=$gone_bpm"
+      # nothing of this run may load the link for the next one
+      for n in ph posh posh-server; do pkill -x "$n" 2>/dev/null; done
+      pkill -f "ControlPath=$T/" 2>/dev/null
+      sleep 2
+      rm -rf "$T/remote"
+    done
+    MEASURE
+    cat >"$T/inner.sh" <<'INNER'
+    set -uo pipefail
+    ip link set lo up
+    links="$(ip -o link show | awk -F': ' '{print $2}' | tr '\n' ' ')"
+    if [ "$links" != "lo " ]; then echo "refusing: not an isolated netns (links: $links)"; exit 1; fi
+    half=$((RTT / 2)); args=()
+    [ "$half" -gt 0 ] && args+=(delay "${half}ms")
+    [ "$LOSS" != 0 ] && args+=(loss "${LOSS}%")
+    [ "$RATE" != 0 ] && args+=(rate "${RATE}kbit")
+    # netem with no impairment still gives the qdisc counters the measure reads
+    tc qdisc add dev lo root netem "${args[@]}" || { echo "netem unavailable"; exit 2; }
+    echo "qdisc: $(tc qdisc show dev lo)"
+    # the capture needs this namespace's root; it sees what netem delivered
+    : >"$LOSSY_T/marks"
+    tcpdump -i lo -n -tt -l udp >"$LOSSY_T/pcap.txt" 2>/dev/null &
+    cap=$!
+    sleep 0.5
+    # sshd will not run as a root it cannot drop: measure as the invoking user
+    unshare --user --map-user="$OUTER_UID" --map-group="$OUTER_GID" bash "$LOSSY_T/measure.sh"
+    kill "$cap" 2>/dev/null; wait "$cap" 2>/dev/null
+    # who sends after the viewer left: delivered UDP packets and bytes per flow
+    while read -r run start; do
+      end="$(awk -v r="$run" '$1 == r && $3 == "gone-end" {print $2}' "$LOSSY_T/marks")"
+      echo "== $run, after the viewer left: delivered UDP by flow (packets, bytes)"
+      awk -v a="$start" -v b="$end" '{t=$1*1000; if (t < a || t > b) next; f=$3" > "$5; sub(/:$/,"",f); n[f]++; s[f]+=$NF}
+        END {for (f in n) printf "  %6d pkt %8d B  %s\n", n[f], s[f], f}' "$LOSSY_T/pcap.txt" | sort -rn | head -n 8
+      echo "  delivered UDP packets per 5 s after the viewer left (all flows), and the commonest lengths:"
+      awk -v a="$start" -v b="$end" '{t=$1*1000; if (t < a || t > b) next; k=int((t-a)/5000); n[k]++; l[$NF]++}
+        END {for (k=0;k<=int((b-a)/5000);k++) printf "  %d", n[k]; print ""; for (x in l) printf "  len %s: %d\n", x, l[x]}' "$LOSSY_T/pcap.txt" \
+        | { IFS= read -r first; echo "$first"; sort -t: -k2 -rn | head -n 4; }
+    done < <(awk '$3 == "gone-start" {print $1, $2}' "$LOSSY_T/marks")
+    INNER
+    echo ">> rtt={{ rtt_ms }}ms loss={{ loss_pct }}% rate={{ rate_kbit }}kbit ssh={{ ssh }} runs={{ runs }} window={{ window_s }}s"
+    env LOSSY_T="$T" RTT='{{ rtt_ms }}' LOSS='{{ loss_pct }}' RATE='{{ rate_kbit }}' SSHMODE='{{ ssh }}' RUNS='{{ runs }}' \
+      ECHO_N='{{ echo_n }}' WINDOW='{{ window_s }}' TMOUT_S='{{ tmout }}' JOIN_MAX='{{ join_max_s }}' \
+      REAL_SSHD="$real_sshd" OUTER_UID="$(id -u)" OUTER_GID="$(id -g)" \
+      unshare --user --map-root-user --net --pid --fork --mount-proc bash "$T/inner.sh"
+
 # Print the OpenSSH ssh_config(5) paragraphs that POSH_SSH_SHARE relies on
 # (ControlMaster, ControlPath, ControlPersist, ServerAliveInterval,
 # ServerAliveCountMax), from the man output of the ssh on PATH. Use when
