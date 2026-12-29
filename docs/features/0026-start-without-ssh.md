@@ -19,15 +19,20 @@ After that, posh talks UDP on its own. ssh's only product is that line.
 
 ADR 0010 measured what that costs on a bad link. The ssh leg is 72 to 100 %
 of the join time on every lossy point. At 2 s round trip and 30 % loss it does
-not finish at all. posh's own part, measured with ssh replaced by a local
-command, joins in 1 to 12 s on the same links.
+not finish at all. posh's own part joins in 1 to 12 s on the same links.
 
-| RTT / loss / rate | join with real ssh | ssh leg alone | posh's own part (`stub`) |
+Each ADR 0010 row is one run, not a median. "posh's own part" is the
+`stub` row (ssh replaced by a local command) where ADR 0010 has one, and
+otherwise the time after ssh finished in the real-ssh run.
+
+| RTT / loss / rate | join with real ssh | ssh leg alone | posh's own part |
 |---|---|---|---|
-| 500 ms / 10 % / 50 kbit | 11.9 s | 10.5 s | 1.2 to 1.3 s |
-| 1 s / 30 % / 50 kbit | 32.4 s | 29.8 s | 4.3 s |
+| 500 ms / 10 % / 50 kbit | 11.9 s | 10.5 s | 1.2 s (after ssh, real-ssh run; no stub row) |
+| 1 s / 30 % / 50 kbit | 32.4 s | 29.8 s | 4.3 s (`stub`) |
 | 2 s / 30 % / 50 kbit | failed after 138 s | did not finish | — |
-| 2 s / 50 % / 50 kbit | none within 600 s | did not finish | 11.5 s |
+| 2 s / 50 % / 50 kbit | none within 600 s | did not finish | 11.5 s (`stub`, with `POSH_CONNECT_TMOUT=0`) |
+
+posh#284 (in progress) is expected to shrink posh's own part.
 
 This record designs a start with **no ssh at all**. The host learns who the
 user is from the operator's hardware card, as papi publishes the card's root
@@ -92,7 +97,7 @@ shape.
 | papi `ssh-sync` (FDR 0005, proposed) | no | It writes `authorized_keys` for sshd. The point is to need no sshd. |
 | piggy-ca's session hierarchy (card root, holder intermediate, session leaf) | **yes, for the client** | Built for exactly this: the card signs an intermediate (days); the holder issues leaves (hours) with "no card, no PIN, no touch" (piggy-ca(1)). A join then needs no card. |
 | piggy-ca's server leaves (`serverAuth`) | **yes, for the host**, with a change | piggy-ca issues them, but the session hierarchy cannot (its intermediate is `clientAuth` only). A host leaf needs a separate root or the pilot root. To be settled with piggy (below). |
-| piggy's minted keys (RFC 0014) | **yes, where it runs** | A leaf key that lives only in the holder's memory and is not exportable: a powered-off stolen laptop holds no usable key. |
+| piggy's minted keys (RFC 0014) | **yes, where it runs** | A leaf key that lives only in the holder's memory and is not exportable. What matters as much is where the holder's **intermediate** key lives, since it issues leaves with no card; piggy-ca(1) says a holder restart loses its keys, which suggests memory only, but that is to be confirmed by piggy (below). |
 | piggy's signed acts (RFC 0013/0016) | **yes, for revocation** | A withdrawal act names an intermediate or leaf by digest. piggy says where verifiers obtain revocations "is the consumers' concern": this record names a place (§3). |
 | markl-id (every key, signature and digest names its algorithm) | **yes** | On the wire in a compact binary form (§6). |
 | Noise IK | **the shape, not the suite** | One round trip, the initiator knows the responder's static key, the initiator's identity is encrypted. Noise defines only Curve25519 and Curve448 for DH; a P-384 Noise suite is not standard, so posh would be inventing one. |
@@ -110,16 +115,17 @@ contents of sessions.
 | who | can | must not be able to |
 |---|---|---|
 | a stranger on the internet who finds the UDP port | send any datagram, from any address | learn that a listener is there; make it do work beyond a hash; use it to amplify traffic to a third party; log in |
-| an on-path observer (sees everything) | record every datagram | learn who logs in, the session key, or the contents; replay a recorded start to any effect |
+| an on-path observer (sees everything) | record every datagram | learn the session key or the contents, even after a later theft of the host's static key; learn who logs in, **unless** it later steals the host's static key (the leaf and the request are sealed under the ephemeral-static secret only, as in Noise IK); replay a recorded start to any effect |
 | an on-path attacker (changes and drops datagrams) | drop, delay, repeat, reorder | anything beyond denying service, which no protocol prevents |
 | whoever controls papi's web server | serve any document | grant a login: the root must carry the cards' signatures, and its version must not go back |
-| a thief of a powered-off client machine | read its disk | log in: the leaf key lives only in the holder's memory (RFC 0014) |
+| a thief of a powered-off client machine | read its disk | log in. This holds only if neither the leaf key nor the holder's intermediate key is on disk; the leaf's is memory only (RFC 0014), the intermediate's is to be confirmed by piggy |
 | a thief of a running, unlocked client machine | use the holder | log in after the intermediate expires (days), or after the operator revokes it, whichever is first |
 | another user on the host | send datagrams to my listener | log in as me: my listener trusts only my card root |
 
-**Out of scope:** a stolen card together with its PIN; a compromised host
-(it already has the account); the operator's own client machine compromised
-while it is in use.
+**Out of scope:** a stolen card together with its PIN; a compromised host,
+**for that host only** (it already has the account there; it must gain
+nothing on any other host, §3 "Roles"); the operator's own client machine
+compromised while it is in use.
 
 ## 3. Trust, in both directions
 
@@ -180,6 +186,22 @@ ep ..> ccache : verifies the host leaf ends at a key in the root
    intermediate's name constraints; that is a later refinement, and an
    operator decision.
 
+### Roles: which CA key may sign which kind of certificate
+
+Client chains and host leaves end at keys listed in the **same** signed root.
+Without a rule, a host leaf and its static key, stolen from one compromised
+host, could sign an INIT and log in as `alice` on every other host. So both
+sides check the role, not only the chain:
+
+| presented as | must chain to | must carry | refused otherwise |
+|---|---|---|---|
+| a client (session leaf + intermediate) | a CA key the root marks as a **session** CA | EKU `clientAuth` on leaf and intermediate | a host leaf, a leaf from the host CA |
+| a host (host leaf) | a CA key the root marks as a **host** CA | EKU `serverAuth` | a session leaf, a leaf from a session CA |
+
+The root must therefore say which of its keys signs which role. That is a
+change to papi's signed root or to piggy's profiles (below); until it exists
+the listener and client each configure the two CA key sets separately.
+
 ### The user knows the host
 
 1. The host holds a static key pair for the handshake, generated on the host
@@ -188,8 +210,9 @@ ep ..> ccache : verifies the host leaf ends at a key in the root
    session hierarchy cannot issue it (its intermediate is `clientAuth` only
    and neither of its CAs issues server leaves), so the host leaf needs its
    own root key, listed in the same signed root; piggy owns that choice.
-2. The client checks that the host leaf chains to a CA key in its cached root,
-   and that the name in the leaf is the name the operator typed. It does not
+2. The client checks that the host leaf chains to a host CA key in its cached
+   root, carries `serverAuth` (the roles table above), and that the name in
+   the leaf is the name the operator typed. It does not
    pin a key: a host that rotates its key presents a new leaf under the same
    root and is accepted.
 3. **First contact.** The client needs the host's static key before it sends
@@ -213,11 +236,15 @@ for days.
 - The operator signs a **withdrawal act** (piggy RFC 0013/0016) naming the
   intermediate's digest.
 - Hosts learn of it from a revocation list beside papi's root, fetched with the
-  root (a change to papi, named below). Until papi carries one, the operator
-  pushes it to a host by hand (`posh listen deny DIGEST`) or stops the
-  listener.
+  root (a change to papi, named below). The listener refreshes the root and
+  the list every 15 minutes (a proposed figure, the operator's to change), so
+  a revocation takes effect within 15 minutes of reaching papi on every host
+  that can reach papi. Until papi carries a list, the operator pushes a
+  revocation by hand (`posh listen deny DIGEST`) or stops the listener; on the
+  bad link that needs a way into every host, which is ssh, so the by-hand path
+  is a stopgap for good links only.
 - What a thief can do before that: log in as the operator on every host that
-  trusts the root, until the intermediate expires. This is the main cost of
+  trusts the root, until the intermediate expires or the revocation arrives. This is the main cost of
   "no card per join". Shorter intermediates (one day instead of seven) cut it,
   at one card tap per day; an operator decision.
 
@@ -234,7 +261,7 @@ participant "posh endpoint\n(client machine)" as C
 participant "listener\n(host, runs as the user)" as L
 participant "posh server agent\n(spawned by the listener)" as S
 note over C: has: cached root, host leaf,\nsession leaf from the holder
-C -> L : INIT (one datagram, about 1100 B)\nmac1 = MAC(hash(host public key), datagram)\nHPKE enc to host static key\n+ client ephemeral key\n+ sealed { timestamp, session leaf, intermediate digest,\n          request, signature by the leaf over the transcript }
+C -> L : INIT (one datagram, 1150 B, padded)\nmac1 = MAC(hash(host public key), datagram)\nHPKE enc to host static key\n+ client ephemeral key\n+ sealed { timestamp, session leaf, intermediate digest,\n          request, signature by the leaf over the transcript }
 note over L: 1. mac1 wrong: drop, silently\n2. under load and no valid mac2: COOKIE reply\n3. open HPKE, check timestamp > last seen for this leaf\n4. verify chain to the root, revocation, signature
 L -> S : spawn, as `ssh host posh server agent` does today
 S --> L : POSH CONNECT <port> <key>
@@ -259,12 +286,13 @@ C -> S : posh UDP transport (unchanged)
 | sealed: timestamp (TAI64N) | 12 | replay (below) |
 | sealed: session leaf (DER) | about 550 | the client's identity, hidden from observers |
 | sealed: intermediate digest | 34 | the intermediate travels only when the host lacks it |
-| sealed: request (account, target session, flags) | about 50 | |
+| sealed: request (target session, flags) | about 50 | no account field: the listener can only be one account, so a field that could disagree is left out |
 | sealed: signature by the leaf over everything above and the host key digest | 96 | client authentication, bound to this host |
 | AEAD tag | 16 | |
 | mac1 | 16 | keyed by a hash of the host's public key: a stranger who does not know it gets silence |
 | mac2 | 16 | the cookie under load, else zero |
-| **total** | **about 1110** | fits one datagram |
+| padding | to 1150 | every INIT has the same length; a shorter datagram is dropped before any reply of any kind (§5) |
+| **total** | **1150, fixed** | fits one datagram |
 
 **RESP** (host to client), one datagram: type, the two indexes, the host's
 ephemeral public key (97 B), and sealed `{ port, key, server identity, the
@@ -302,29 +330,42 @@ posh#145).
 
 ### Replay of INIT
 
-A recorded INIT, played again, would open fine. Three rules:
+A recorded INIT, played again, would open fine. Four rules:
 
 1. **The same bytes again within 60 s** are a resend by the real client (it
    resends on loss). The listener answers with the **same RESP**, kept by
    INIT digest for 60 s. An attacker who replays it gets a datagram it cannot
    open, sent to the address the INIT came from, smaller than what it sent.
 2. **A timestamp not newer than the last one accepted for this leaf** is
-   dropped. The listener keeps, per leaf key, the greatest timestamp; leaves
-   live hours, so the table is small. It is written to disk, so a restart of
-   the listener does not reopen the window.
+   refused. The listener keeps, per leaf key, the greatest timestamp; leaves
+   live hours, so the table is small. It is written to disk and **synced
+   before** the listener spawns anything for the INIT, so a crash between the
+   spawn and the write cannot let the same INIT start a second server. The
+   refusal is a REJECT, "stale timestamp, last accepted T", sealed to the
+   client like RESP (it comes after `mac1`, HPKE and the signature, so it
+   tells a stranger nothing).
 3. **A leaf the listener has never seen** is accepted only if its timestamp is
    within 5 minutes of the host's clock. This is the only place the two
    clocks must agree.
+4. **The client re-stamps** on a stale-timestamp REJECT, and after three
+   unanswered resends of the same bytes: a new INIT with a new timestamp and a
+   new ephemeral key. This covers a listener restarted within 60 s of
+   accepting (its RESP cache is in memory, so the real client's resend would
+   now hit rule 2), two attaches from one client racing on one leaf, and a
+   client clock stepped back.
 
-What a replay can never do: obtain a key (RESP is sealed to the client's
-ephemeral key, which only the real client holds) or start anything new (the
-request is the same; at most the same session is attached again).
+What a replay cannot do: obtain a key (RESP is sealed to the client's
+ephemeral key, which only the real client holds), or start a second server
+(rule 2 is durable before the spawn); at most, within the 60 s of rule 1, it
+makes the listener send the cached RESP again.
 
 ### Loss, resends, and the first message
 
 - The client sends INIT, then the same bytes again every 1 s (posh's existing
   `MAX_RTO`), for at most 60 s, then gives up and falls back (§8). The
-  measured option of sending INIT twice, 20 ms apart, is shown below.
+  measured option of sending INIT twice, 20 ms apart, is shown below. On a
+  50 kbit link one INIT a second is about 18 % of the link per pending join,
+  about 35 % with INIT sent twice.
 - The listener keeps no timer and no state before INIT verifies. A lost RESP
   is recovered by the client's resend, answered from the RESP cache.
 - Duplicates are harmless (rule 1); reordering cannot happen within one
@@ -338,9 +379,10 @@ request is the same; at most the same session is attached again).
 | attack | answer |
 |---|---|
 | port scan | silence. Without the right `mac1` (which needs the host's public key) nothing is answered, and nothing in a reply names posh |
-| amplification (a spoofed source address) | RESP and COOKIE are smaller than INIT. The HELLO of first contact may answer at most 3 times what it received from an address it has not seen a valid INIT from (QUIC's rule); the client pads HELLO to 1200 bytes |
+| amplification (a spoofed source address) | A datagram shorter than a padded INIT (1150 B) or HELLO (1200 B) gets no reply of any kind, REJECT and COOKIE included, even with a valid `mac1` (which anyone can compute, the host key being public). RESP, COOKIE and REJECT are smaller than INIT. The HELLO of first contact may answer at most 3 times what it received from an address it has not seen a valid INIT from (QUIC's rule); the client pads HELLO to 1200 bytes |
 | replay of INIT | §4, rules 1 to 3 |
-| exhausting the host's CPU | each INIT that passes `mac1` costs one decapsulation and up to two signature checks (well under a millisecond on any current CPU; to be measured). Above a rate (say 20 per second) the listener answers only INITs that carry a valid cookie (`mac2`), which costs the client one round trip and binds the work to a real return address. A token bucket per source address bounds the rest |
+| exhausting the host's CPU | each INIT that passes `mac1` costs one P-384 decapsulation and up to two P-384 signature checks: not measured; in pure Rust it may be a few milliseconds, and step 1 measures it. Above a rate (say 20 per second) the listener answers only INITs that carry a valid cookie (`mac2`), which costs the client one round trip and binds the work to a real return address. A token bucket per source address bounds the rest |
+| a malformed certificate | HPKE is to a public key, so **anyone** can make an INIT that opens, and the leaf's DER is then parsed before anything has authenticated it. The X.509 parser is pre-authentication attack surface: it must be a memory-safe parser chosen for hostile input (in Rust, with no unsafe in the parse path), with a size bound before parsing, and fuzzed |
 | exhausting the host's memory | no state before INIT verifies; the RESP cache and the timestamp table are bounded and keyed by verified leaves |
 | a known host key, guessed `mac1` | `mac1` is a filter, not a secret: the host's public key is public. It stops scanners, not attackers; the cookie and the bucket stop those |
 
@@ -448,9 +490,13 @@ Measured 2026-12-29, 30 trials per row, rate 50 kbit, no failure in any row
 
 **The join, estimated.** The handshake only replaces the ssh leg; posh's own
 transport still has to start after it. ADR 0010's `stub` rows measure that
-part (ssh replaced by a local command). Adding the medians gives an estimate,
-not a measurement (a sum of medians is not the median of a sum, and the
-listener's spawn of `posh server agent` is local and not counted):
+part (ssh replaced by a local command) at 1 s and 2 s; at 500 ms the figure is
+the time after ssh in the real-ssh run. Adding them gives a rough estimate,
+not a measurement: each ADR 0010 figure is a single run, so this adds a
+30-trial median to one sample; the 2 s / 50 % stub ran with
+`POSH_CONNECT_TMOUT=0`; and the listener's local spawn of `posh server agent`
+is not counted. The handshake numbers themselves are comparable to ADR 0010's,
+since both recipes shape the link the same way.
 
 | | 500 ms / 10 % | 1 s / 30 % | 2 s / 50 % |
 |---|---|---|---|
@@ -467,9 +513,9 @@ listener's spawn of `posh server agent` is local and not counted):
   shorter. The reason is the count of datagrams that must all arrive: B needs
   one each way, Q needs a flight of three and then a flight of two. At 50 %
   loss a three-datagram flight arrives whole one time in eight.
-- **The model flatters Q.** Real QUIC doubles its probe timeout after each
-  loss; the model resends every second. Q's real numbers would be worse,
-  especially in the tail.
+- **The model probably flatters Q.** Real QUIC doubles its probe timeout
+  after each loss; the model resends every second. Q's real numbers are
+  expected to be worse, especially in the tail; not measured.
 - **Sending INIT twice** (20 ms apart) halves B's tail at 50 % loss
   (p90 11.4 s to 5.4 s) for one extra kilobyte per join. The two copies are
   lost together more often than independent loss would predict, since netem
@@ -492,8 +538,15 @@ listener's spawn of `posh server agent` is local and not counted):
 - **When the endpoint uses the listener:** when it has an enrollment record
   for the host and a valid session leaf. Otherwise it uses ssh as today.
 - **When the listener does not answer:** the endpoint starts the ssh bootstrap
-  in parallel after 5 s, and takes whichever finishes first (as "happy
-  eyeballs" races addresses). It does not wait out the 60 s.
+  in parallel and takes whichever finishes first (as "happy eyeballs" races
+  addresses). It does not wait out the 60 s. The race must not start too
+  early: the model's p90 is 4.3 s at 1 s / 30 % and 11.4 s at 2 s / 50 %, so a
+  fixed 5 s would start ssh on most joins on exactly the links this is for,
+  where ssh competes for the same 50 kbit and may raise an agent or card
+  prompt. The race starts after max(5 s, 8 × the endpoint's last smoothed
+  RTT to the host), and not at all when the endpoint's last loss estimate on
+  that path is above 20 % (there ssh would not finish anyway); the endpoint
+  then says that it is still trying and that ssh can be forced.
 - **When papi cannot be fetched:** nothing changes at join time; both sides use
   their cached root. When the cached root passes its `not-after` and cannot be
   refreshed, the listener refuses every INIT (fail closed, as papi §16.3
@@ -513,7 +566,11 @@ listener's spawn of `posh server agent` is local and not counted):
 
 1. `posh listen` (a user service): opens one UDP port, answers INIT as in §4
    with P-384 only, spawns `posh server agent`, returns its port and key in
-   RESP. No COOKIE yet: a fixed rate limit instead.
+   RESP. No COOKIE yet: a token bucket per source address, applied after
+   `mac1` and the length check, instead. A global limit by count alone would
+   let a spoofer lock the operator out; the per-source bucket narrows that but
+   does not close it (a spoofer can spread over many addresses). This is a
+   known denial-of-service gap of step 1, closed by the cookie in step 2.
 2. `posh listen enroll HOST` (on the client, over ssh): generates the host's
    static key, has the card issue its host leaf, copies the leaf and port into
    the client's cache. The card root is configured on the listener by hand
@@ -557,11 +614,13 @@ them.
 
 - **piggy:** a host leaf profile (`serverAuth`) under a root that may issue
   server leaves (the session hierarchy cannot); whether a session leaf may be
-  for a key on the client machine and what its key usage is; whether markl has
-  a binary form for the wire; a withdrawal act for an intermediate.
-- **papi:** how hosts come to trust the signed root (papi#136); optionally
-  host leaves beside the root (no ssh at enrollment); a revocation list beside
-  the root.
+  for a key on the client machine and what its key usage is; **whether the
+  holder's intermediate key is ever on disk** (§2); whether markl has a binary
+  form for the wire; a withdrawal act for an intermediate.
+- **papi:** how hosts come to trust the signed root (papi#136); **which root
+  key signs which role** (session CA or host CA, §3 "Roles"); optionally host
+  leaves beside the root (no ssh at enrollment); a revocation list beside the
+  root.
 
 ## Questions for the operator
 
@@ -582,7 +641,31 @@ them.
 
 ## Second reading
 
-FILL_REVIEW
+An adversarial reading by a second posh session (posh/kind-pine, the author
+of ADR 0010), 2026-12-29, of commit `7073b211`. Fourteen findings; each is
+answered in this record as it now stands.
+
+| # | severity | finding | answer |
+|---|---|---|---|
+| 1 | high | Host leaves and session intermediates chain to keys in the same root, so a host leaf and key stolen from one host could sign an INIT and log in as the user on every other host (and a session leaf could pose as a host). | Accepted. §3 "Roles": each side requires the right EKU and a CA key marked for that role; the root must say which key signs which role (a papi or piggy change). §2 now says a compromised host is out of scope for itself only. |
+| 2 | high | Across a listener restart: (a) a crash after the spawn and before the timestamp reaches disk lets the same INIT start a second server; (b) a restart within 60 s turns the real client's resends into stale timestamps and loses the join for a minute. "Start anything new: never" was false under (a). | Accepted. §4 rule 2: the timestamp is synced to disk before any spawn. Rule 4: the client re-stamps after three unanswered resends. The claim is corrected. |
+| 3 | medium | Two attaches sharing one leaf, or a clock stepped back, race on rule 2 and are dropped silently. | Accepted. A sealed REJECT "stale timestamp, last accepted T", and the client re-stamps on it (rules 2 and 4). |
+| 4 | medium | A short datagram with a valid `mac1` (anyone can compute it) could draw a REJECT or COOKIE larger than itself. | Accepted. INIT is padded to a fixed 1150 B and anything shorter gets no reply of any kind (§4, §5). |
+| 5 | medium | "Well under a millisecond" was a guess; and since HPKE is to a public key, the leaf's DER is parsed before authentication. | Accepted. The cost is marked unmeasured, to be measured in step 1; a §5 row names the X.509 parser as pre-authentication attack surface, with its requirements. |
+| 6 | medium | The leaf and request are sealed only under the ephemeral-static secret, so a later theft of the host key reveals recorded identities. | Accepted. Stated in §2's table (Noise IK has the same property). The session key stays protected by the ephemeral-ephemeral secret. |
+| 7 | medium | A fixed 5 s ssh race starts ssh on most joins on the bad links (model p90 4.3 s and 11.4 s). | Accepted. §8: the race waits max(5 s, 8 × smoothed RTT) and is skipped when the path's loss is above 20 %. |
+| 8 | medium | The powered-off thief: the question is the holder's intermediate key, not the leaf's. | Accepted. §1 and §2 now say so and leave it open; the question is listed for piggy. |
+| 9 | medium | The 500 ms "stub" figure was not a stub row; ADR 0010 rows are single runs; the 2 s / 50 % stub used `POSH_CONNECT_TMOUT=0`; posh#284 will shrink the tails. | Accepted. The problem table and "The join, estimated" now say all four. The handshake numbers stand (the same link shaping). |
+| 10 | medium | No refresh interval for the root and revocation list, so revocation had no bound; `posh listen deny` by hand needs ssh on the bad link. | Accepted. A proposed 15-minute refresh (the operator's to change); the by-hand path is called a stopgap for good links. |
+| 11 | low | An account field in the request can disagree with the listener's one account. | Accepted. Dropped. |
+| 12 | low | Bandwidth of resends on 50 kbit. | Accepted. About 18 % of the link per pending join, 35 % with INIT twice (§4). |
+| 13 | low | "Q is worse than modelled" is unmeasured. | Accepted. Now "expected", "not measured". |
+| 14 | low | A fixed global rate limit in step 1 lets a spoofer lock the operator out. | Accepted. A per-source bucket after `mac1` and the length check, and the remaining gap is named as a known denial-of-service gap of step 1. |
+
+The reader found the key schedule sound for host authentication and for the
+forward secrecy of RESP, provided both ephemeral keys are erased after use;
+the HPKE mode and exporter use were not reviewed in detail. That remains for
+the security review that `experimental` requires.
 
 ## References
 
