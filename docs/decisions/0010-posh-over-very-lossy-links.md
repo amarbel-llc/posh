@@ -114,6 +114,16 @@ Cold join, ssh leg against the rest (from the run's own timeline):
    "first message lost, slow first retransmit" finding of
    `docs/plans/2026-11-04-connect-followups-2-4.md`, which is planned but
    not built.
+   *Built in posh#284 (2026-12-29):* the viewer resends its first message
+   on the RTO until a frame comes; the endpoint sends the first OPEN twice
+   and the first session message right behind each OPEN; and a viewer whose
+   endpoint is connected no longer gives up at 15 s (the endpoint's own
+   OPEN budget bounds it). Re-measured with `ssh=stub`, three runs each:
+   1 s / 30 % / 50 kbit joins in 1.26 to 1.28 s (4.3 s in the row above);
+   2 s / 50 % / 50 kbit joins in 2.5, 4.7 and 2.6 s with posh's default
+   timeout (the row above needed `POSH_CONNECT_TMOUT=0` and took 11.5 s).
+   The earlier rows are one run each, from another day, so this is not a
+   same-hour comparison.
 5. **Key to echo is about 1.3 RTT, plus one RTO per lost packet.** At
    500 ms RTT 0.85 s; at 1 s 1.3 s with outliers at 2.3 s; at 2 s 2.3 to
    6.4 s. The retransmission timeout is capped at 1 s (`MAX_RTO`,

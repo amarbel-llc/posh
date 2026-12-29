@@ -2051,6 +2051,14 @@ fn drive_client(
         .and_then(|v| v.parse::<u64>().ok())
         .map(|s| s.saturating_mul(1000))
         .unwrap_or(15_000);
+    let connect_timeout = first_frame_deadline_ms(
+        connect_timeout,
+        match &st.wire {
+            Wire::Udp(_) => None,
+            Wire::Mux(t) => Some(t.endpoint_state()),
+        },
+        std::env::var("POSH_MUX_FALLBACK_TMOUT").ok().as_deref(),
+    );
     let mut heard = false;
 
     // Immediate takeover (posh#195): open the alt screen NOW, then show the
@@ -2068,15 +2076,19 @@ fn drive_client(
 
     // Hello: teaches the server our address and terminal size.
     send_message(st);
+    let fast_establish = fast_establish_from(std::env::var("POSH_FAST_ESTABLISH").ok().as_deref());
 
     let result: Result<i32> = 'client: loop {
         let iter_start = st.stats.instrument().then(Instant::now);
         st.stats.note_loop_iter();
         let now = now_ms();
-        let mut deadline = st.last_send + HEARTBEAT_INTERVAL;
-        if !st.outbox.is_empty() || st.flags != 0 {
-            deadline = deadline.min(st.last_send + st.wire.rto());
-        }
+        let mut deadline = session_send_due_at(
+            st.last_send,
+            st.wire.rto(),
+            !st.outbox.is_empty() || st.flags != 0,
+            fast_establish && !heard,
+            matches!(st.wire, Wire::Mux(_)),
+        );
         deadline = deadline.min(now + st.notify.wait_time(now));
         if st.predict.needs_timer()
             || (st.predict_render == RenderStyle::Lookalike && st.predict.active())
@@ -2550,9 +2562,14 @@ fn drive_client(
         );
 
         let session_due = send_now
-            || ((!st.outbox.is_empty() || st.flags != 0)
-                && now.saturating_sub(st.last_send) >= st.wire.rto())
-            || now.saturating_sub(st.last_send) >= HEARTBEAT_INTERVAL;
+            || now
+                >= session_send_due_at(
+                    st.last_send,
+                    st.wire.rto(),
+                    !st.outbox.is_empty() || st.flags != 0,
+                    fast_establish && !heard,
+                    matches!(st.wire, Wire::Mux(_)),
+                );
         // RFC 0011 §4.1 sender discipline: the pending session message (if
         // one is due) goes first, then the agent mux's instructions — which
         // also flow on message-less iterations. Baseline mode has no mux, so
@@ -2671,6 +2688,73 @@ fn show_pop_notice(st: &mut ClientState, notice: &crate::picker::PopNotice) -> b
     );
     st.initialized = false; // repaint to show the overlay
     true
+}
+
+/// The mux wire's RTO is 50 ms before the endpoint has an RTT sample, which
+/// would flood the endpoint with first-message resends; until a frame is
+/// heard the resend waits at least this long (posh#284).
+const MUX_PRE_ESTABLISH_RESEND_FLOOR_MS: u64 = 500;
+
+/// `POSH_FAST_ESTABLISH` (posh#284, default on): until the first frame is
+/// heard, the first message is resent on the RTO instead of the 3 s
+/// heartbeat, and the endpoint sends the first OPEN twice. `0` restores
+/// single sends and heartbeat-paced resends.
+pub(crate) fn fast_establish_from(value: Option<&str>) -> bool {
+    crate::util::parse_default_on_gate(value)
+}
+
+/// When the session message is next due: the heartbeat, sooner on the RTO
+/// while something is pending, and sooner on the (floored) RTO while the
+/// first frame is awaited — the first message carries the size and caps the
+/// server needs before it sends anything.
+fn session_send_due_at(
+    last_send: u64,
+    rto: u64,
+    pending: bool,
+    awaiting_first_frame: bool,
+    mux: bool,
+) -> u64 {
+    let mut due = last_send + HEARTBEAT_INTERVAL;
+    if pending {
+        due = due.min(last_send + rto);
+    }
+    if awaiting_first_frame {
+        let resend = if mux {
+            rto.max(MUX_PRE_ESTABLISH_RESEND_FLOOR_MS)
+        } else {
+            rto
+        };
+        due = due.min(last_send + resend);
+    }
+    due
+}
+
+/// How long to wait for the first frame before giving up, in ms (0: no
+/// limit). On the mux wire an endpoint that reported `Connected` has its
+/// own bound (the OPEN retransmit budget, then a close the front door falls
+/// back on), so the viewer adds none and a slow but live link is not
+/// abandoned at 15 s for a second ssh (posh#284 finding 2). A bootstrapping
+/// or reconnecting endpoint keeps the fixed limit: the foreground fallback
+/// can answer an agent prompt that the endpoint cannot (posh#162).
+/// `POSH_MUX_FALLBACK_TMOUT=N` restores a fixed N s limit for every mux
+/// attach.
+fn first_frame_deadline_ms(
+    connect_timeout: u64,
+    mux_state: Option<crate::remote::mux::MuxConnState>,
+    fallback_env: Option<&str>,
+) -> u64 {
+    use crate::remote::mux::MuxConnState;
+    let Some(state) = mux_state else {
+        return connect_timeout;
+    };
+    if let Some(secs) = fallback_env.and_then(|v| v.trim().parse::<u64>().ok()) {
+        return secs.saturating_mul(1000);
+    }
+    if state == MuxConnState::Connected {
+        0
+    } else {
+        connect_timeout
+    }
 }
 
 /// EOF on the local tty: ask the server to wind down. True only for the
@@ -4410,6 +4494,67 @@ mod tests {
         assert!(token(&mut st, 29_999).is_some());
         assert_eq!(token(&mut st, 30_001), None, "10 s without a re-home");
         assert_eq!(st.notify.message(), "push shell: no answer from the session");
+    }
+
+    /// posh#284 finding 3b: before any frame, the first message is resent
+    /// on the RTO, not the 3 s heartbeat.
+    #[test]
+    fn the_first_message_is_resent_on_the_rto_until_a_frame_is_heard() {
+        assert_eq!(session_send_due_at(10_000, 1_000, false, true, false), 11_000);
+    }
+
+    #[test]
+    fn an_established_client_keeps_the_heartbeat_cadence() {
+        assert_eq!(
+            session_send_due_at(10_000, 1_000, false, false, false),
+            10_000 + HEARTBEAT_INTERVAL
+        );
+        assert_eq!(session_send_due_at(10_000, 700, true, false, true), 10_700, "pending input");
+    }
+
+    #[test]
+    fn the_mux_pre_establish_resend_has_a_floor() {
+        assert_eq!(
+            session_send_due_at(10_000, 50, false, true, true),
+            10_000 + MUX_PRE_ESTABLISH_RESEND_FLOOR_MS
+        );
+        assert_eq!(session_send_due_at(10_000, 50, false, true, false), 10_050, "UDP: no floor");
+    }
+
+    #[test]
+    fn a_connected_endpoint_has_no_client_side_first_frame_deadline() {
+        use crate::remote::mux::MuxConnState;
+        assert_eq!(first_frame_deadline_ms(15_000, Some(MuxConnState::Connected), None), 0);
+    }
+
+    #[test]
+    fn a_reconnecting_endpoint_keeps_the_fixed_deadline() {
+        use crate::remote::mux::MuxConnState;
+        for s in [MuxConnState::Reconnecting, MuxConnState::Bootstrapping, MuxConnState::Draining] {
+            assert_eq!(first_frame_deadline_ms(15_000, Some(s), None), 15_000, "{s:?}");
+        }
+        assert_eq!(first_frame_deadline_ms(15_000, None, None), 15_000, "UDP is unchanged");
+        assert_eq!(first_frame_deadline_ms(15_000, None, Some("5")), 15_000, "UDP ignores it");
+    }
+
+    #[test]
+    fn mux_fallback_tmout_env_restores_the_fixed_deadline() {
+        use crate::remote::mux::MuxConnState;
+        assert_eq!(first_frame_deadline_ms(15_000, Some(MuxConnState::Connected), Some("15")), 15_000);
+        assert_eq!(first_frame_deadline_ms(15_000, Some(MuxConnState::Reconnecting), Some("40")), 40_000);
+        assert_eq!(
+            first_frame_deadline_ms(15_000, Some(MuxConnState::Connected), Some("soon")),
+            0,
+            "unparsable: the default rule"
+        );
+    }
+
+    #[test]
+    fn fast_establish_gate_is_default_on_with_off_switch() {
+        assert!(fast_establish_from(None));
+        assert!(fast_establish_from(Some("1")));
+        assert!(!fast_establish_from(Some("0")));
+        assert!(!fast_establish_from(Some("off")));
     }
 
     /// posh#283: a hung-up terminal reads EOF on every poll. Only the first

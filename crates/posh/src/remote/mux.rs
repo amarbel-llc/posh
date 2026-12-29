@@ -113,6 +113,29 @@ pub fn mux_sessions_selected() -> bool {
     util::parse_default_on_gate(std::env::var("POSH_MUX_SESSIONS").ok().as_deref())
 }
 
+/// `POSH_MUX_EAGER_OPEN` (posh#284, default on): the endpoint sends a
+/// session's newest queued message right after each OPEN, so the remote
+/// links the session one round trip sooner. `0` holds every message until
+/// the remote confirms the OPEN, as before.
+fn eager_open_from(value: Option<&str>) -> bool {
+    util::parse_default_on_gate(value)
+}
+
+/// How soon after the first OPEN its copy goes (posh#284 finding 3a): a
+/// 20 % loss on one send becomes about 4 % on the pair.
+const FIRST_OPEN_COPY_MS: u64 = 75;
+
+/// The wait before the next OPEN send, given how many went already: the
+/// first OPEN's copy follows it closely when fast establish is on, every
+/// later retransmit keeps the RTO cadence.
+fn open_resend_interval(open_sends: u32, rto: u64, fast_establish: bool) -> u64 {
+    if fast_establish && open_sends == 1 {
+        FIRST_OPEN_COPY_MS
+    } else {
+        rto
+    }
+}
+
 /// Maps every byte outside `[A-Za-z0-9._-]` to `-`. The one sanitizer behind
 /// both [`dest_key`] and [`client_id`], pure so it is testable without env
 /// mutation.
@@ -1897,6 +1920,10 @@ fn mux_loop(
     let mut pending_closes: Vec<PendingClose> = Vec::new();
     let mut next_conn_id: u64 = 1;
     let mut verbs: Vec<MuxSessionVerb> = Vec::new();
+    let eager_open = eager_open_from(std::env::var("POSH_MUX_EAGER_OPEN").ok().as_deref());
+    let fast_establish = crate::remote::client::fast_establish_from(
+        std::env::var("POSH_FAST_ESTABLISH").ok().as_deref(),
+    );
     // `None` = never sent, so the FIRST heartbeat goes on the first
     // iteration — the remote learns its peer address within ms of the
     // connection coming up. (A `0` sentinel would NOT work: `now_ms()` is
@@ -1984,7 +2011,9 @@ fn mux_loop(
         for c in &conns {
             if let Some(s) = &c.session {
                 if !s.confirmed {
-                    let due = s.last_open_send.map_or(now, |t| t + conn.rto());
+                    let due = s.last_open_send.map_or(now, |t| {
+                        t + open_resend_interval(s.open_sends, conn.rto(), fast_establish)
+                    });
                     deadline = deadline.min(due.max(now));
                 }
             }
@@ -2517,6 +2546,19 @@ fn mux_loop(
                                     &bytes,
                                 );
                             } else {
+                                // posh#284: once an OPEN is on the wire, a
+                                // message rides right behind it; it stays
+                                // queued, for the confirm flush and the next
+                                // OPEN retransmit.
+                                if eager_open && s.open_sends > 0 {
+                                    send_session_wire(
+                                        &mut conn,
+                                        &mut fragmenter,
+                                        s.chan,
+                                        SESSION_WIRE_DATA,
+                                        &bytes,
+                                    );
+                                }
                                 s.queued.push(bytes);
                             }
                         }
@@ -2764,9 +2806,9 @@ fn mux_loop(
                         expired.push(c.conn_id);
                         continue;
                     }
-                    if s.last_open_send
-                        .is_none_or(|t| now.saturating_sub(t) >= conn.rto())
-                    {
+                    if s.last_open_send.is_none_or(|t| {
+                        now.saturating_sub(t) >= open_resend_interval(s.open_sends, conn.rto(), fast_establish)
+                    }) {
                         s.open_sends += 1;
                         s.last_open_send = Some(now);
                         // posh#211: the first send only — the retransmit
@@ -2794,6 +2836,23 @@ fn mux_loop(
                             SESSION_WIRE_OPEN,
                             &body,
                         );
+                        // posh#284: the remote links the session on its
+                        // first DATA, so the newest message rides right
+                        // after every OPEN instead of waiting for the
+                        // confirm. A DATA ahead of its OPEN is dropped by
+                        // the remote as a straggler, so this is safe
+                        // against reordering and against an older remote.
+                        if eager_open {
+                            if let Some(newest) = s.queued.last() {
+                                send_session_wire(
+                                    &mut conn,
+                                    &mut fragmenter,
+                                    chan,
+                                    SESSION_WIRE_DATA,
+                                    newest,
+                                );
+                            }
+                        }
                     }
                 }
             }
@@ -3061,6 +3120,11 @@ pub struct MuxSessionTransport {
 impl MuxSessionTransport {
     pub fn raw_fd(&self) -> std::os::unix::io::RawFd {
         self.handle.conn.as_raw_fd()
+    }
+
+    /// The endpoint's connection state when this channel was opened.
+    pub fn endpoint_state(&self) -> MuxConnState {
+        self.handle.state()
     }
 
     /// Sends one encoded `ClientMessage` as a `SessionMsg` frame.
@@ -5612,8 +5676,9 @@ mod tests {
         let (mut ipc, ordinal) = ipc_open_session(&mux_socket_path_in(&dir, "m2msg"), b"box:a");
         let mut assembly = sync::FragmentAssembly::new();
         let mut fragmenter = sync::Fragmenter::new();
-        // A message sent BEFORE confirmation queues — the wire must show the
-        // OPEN first, and the data only after the remote's first reply.
+        // A message sent BEFORE confirmation queues: the wire shows the OPEN
+        // first, the message right behind it (posh#284), and the message
+        // again when the remote's first reply confirms the channel.
         ipc.write_all(&encode_mux_frame(MuxTag::SessionMsg, b"early input")).unwrap();
         let (chan, _) = recv_wire_until(&mut server, &mut assembly, |c, m| {
             c.ordinal() == ordinal && m.first() == Some(&SESSION_WIRE_OPEN)
@@ -5737,6 +5802,95 @@ mod tests {
         drop(obs);
         daemon.join().unwrap();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// posh#284 finding 4: the client's first message rides right after the
+    /// OPEN, before any confirm, so the remote links the session in one RTT
+    /// instead of waiting for the confirm round trip.
+    #[test]
+    fn first_session_data_rides_right_after_the_open() {
+        use std::io::Write;
+        let dir = temp_base();
+        let (daemon, mut server) = start_inprocess_daemon(&dir, "m2eager", 2_000, (63880, 63889));
+        let (mut ipc, ordinal) = ipc_open_session(&mux_socket_path_in(&dir, "m2eager"), b"box:e");
+        ipc.write_all(&encode_mux_frame(MuxTag::SessionMsg, b"size and caps")).unwrap();
+        let mut assembly = sync::FragmentAssembly::new();
+        recv_wire_until(&mut server, &mut assembly, |c, m| {
+            c.ordinal() == ordinal && m.first() == Some(&SESSION_WIRE_OPEN)
+        });
+        // No confirm is ever sent: the DATA must still arrive.
+        let (_, data) = recv_wire_until(&mut server, &mut assembly, |c, m| {
+            c.ordinal() == ordinal && m.first() == Some(&SESSION_WIRE_DATA)
+        });
+        assert_eq!(&data[1..], b"size and caps");
+        drop(ipc);
+        daemon.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// posh#284 finding 4: a lost OPEN loses its DATA too, so every OPEN
+    /// retransmit carries the newest queued message again.
+    #[test]
+    fn an_open_retransmit_carries_the_newest_queued_data_again() {
+        use std::io::Write;
+        let dir = temp_base();
+        let (daemon, mut server) = start_inprocess_daemon(&dir, "m2eagr", 3_000, (63890, 63899));
+        let (mut ipc, ordinal) = ipc_open_session(&mux_socket_path_in(&dir, "m2eagr"), b"box:r");
+        ipc.write_all(&encode_mux_frame(MuxTag::SessionMsg, b"older")).unwrap();
+        ipc.write_all(&encode_mux_frame(MuxTag::SessionMsg, b"newest")).unwrap();
+        let mut assembly = sync::FragmentAssembly::new();
+        // Skip to the second OPEN (a retransmit), then the DATA after it.
+        for _ in 0..2 {
+            recv_wire_until(&mut server, &mut assembly, |c, m| {
+                c.ordinal() == ordinal && m.first() == Some(&SESSION_WIRE_OPEN)
+            });
+        }
+        let (_, data) = recv_wire_until(&mut server, &mut assembly, |c, m| {
+            c.ordinal() == ordinal && m.first() == Some(&SESSION_WIRE_DATA)
+        });
+        assert_eq!(&data[1..], b"newest", "the retransmit carries the newest message");
+        drop(ipc);
+        daemon.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_first_open_is_sent_twice_then_on_the_rto() {
+        assert_eq!(open_resend_interval(1, 1_000, true), FIRST_OPEN_COPY_MS);
+        assert_eq!(open_resend_interval(2, 1_000, true), 1_000, "later retransmits keep the RTO");
+        assert_eq!(open_resend_interval(1, 1_000, false), 1_000, "gate off: one send per RTO");
+    }
+
+    /// posh#284 finding 3a over the harness: two OPEN copies well inside one
+    /// pre-sample RTO (1 s), before any answer.
+    #[test]
+    fn the_first_open_copy_reaches_the_peer_before_one_rto() {
+        let dir = temp_base();
+        let (daemon, mut server) = start_inprocess_daemon(&dir, "m2twice", 2_000, (63900, 63909));
+        let (ipc, ordinal) = ipc_open_session(&mux_socket_path_in(&dir, "m2twice"), b"box:2");
+        let mut assembly = sync::FragmentAssembly::new();
+        recv_wire_until(&mut server, &mut assembly, |c, m| {
+            c.ordinal() == ordinal && m.first() == Some(&SESSION_WIRE_OPEN)
+        });
+        let first_at = util::now_ms();
+        recv_wire_until(&mut server, &mut assembly, |c, m| {
+            c.ordinal() == ordinal && m.first() == Some(&SESSION_WIRE_OPEN)
+        });
+        let gap = util::now_ms() - first_at;
+        assert!(gap < 500, "the copy came {gap} ms after the first OPEN");
+        drop(ipc);
+        daemon.join().unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn eager_open_gate_is_default_on_with_off_switch() {
+        for v in [None, Some(""), Some("1"), Some("yes")] {
+            assert!(eager_open_from(v), "{v:?} keeps the eager open on");
+        }
+        for v in ["0", "false", "off", "no"] {
+            assert!(!eager_open_from(Some(v)), "{v:?} holds DATA until the confirm");
+        }
     }
 
     #[test]

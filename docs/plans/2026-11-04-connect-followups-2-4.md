@@ -6,6 +6,14 @@ as `POSH_SSH_SHARE` at 85c0b55). It also records how the shared ssh master
 can fail, and how to tell from a real run whether it hangs the picker.
 Code references are to master at 85c0b55.
 
+## Status
+
+Findings 4, 3 (3a and 3b; not the optional 3c) and 2 are built under
+posh#284, with the overrides named below. Not done: the fallback reuse of
+the shared master (finding 2's optional part), the lower OPEN budget for
+initial opens, and the modal text for a connected endpoint. The
+measurements are in ADR 0010.
+
 ## Recommended order
 
 1. **Finding 4 first** (first frame in 1 RTT): a daemon-only change. It helps

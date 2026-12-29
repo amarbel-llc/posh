@@ -134,6 +134,32 @@ _POSH_CONNECT_TMOUT_
 	second ssh bootstrap with its own window — so on a link that is
 	slow but alive, a larger value avoids paying for that second
 	bootstrap (docs/plans/2026-11-04-slow-connect-poor-links.md).
+	On a mux session channel whose endpoint reported itself connected,
+	this limit does not apply: the endpoint's own OPEN retransmit budget
+	(about a minute) decides, so a slow but live link is not abandoned.
+	See _POSH_MUX_FALLBACK_TMOUT_.
+
+_POSH_MUX_FALLBACK_TMOUT_
+	Seconds a mux session channel waits for its first frame before the
+	front door falls back to a per-invocation connection, for every
+	endpoint state (unset: no limit when the endpoint reported itself
+	connected, and _POSH_CONNECT_TMOUT_ otherwise). Set it to *15* to
+	restore the fixed limit of earlier builds (posh#284).
+
+_POSH_FAST_ESTABLISH_
+	Until the first frame arrives, the client resends its first message
+	on the retransmit timeout (at least 500 ms on a mux channel) instead
+	of every 3 s, and the mux endpoint sends each session's first OPEN
+	twice, 75 ms apart. On by default; *0* (or *false*, *off*, *no*)
+	restores single sends and heartbeat-paced resends (posh#284).
+
+_POSH_MUX_EAGER_OPEN_
+	The mux endpoint sends a session's newest client message right
+	after each OPEN instead of holding it until the remote confirms the
+	OPEN, so the first frame arrives one round trip sooner. On by
+	default; *0* (or *false*, *off*, *no*) holds messages until the
+	confirm (posh#284). Read by the endpoint when it starts, so a
+	running endpoint keeps its setting until it exits.
 
 _POSH_PREDICTION_MODEL_
 	Local-echo prediction model: _always_ (default), _never_,
