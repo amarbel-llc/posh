@@ -195,6 +195,14 @@ joins in 0.7 s, 2.2 s and 3.3 s (median) at 500 ms / 10 %, 1 s / 30 % and
 2 s / 50 %, where the ssh leg takes 10.5 s, 29.8 s and does not finish; a
 QUIC-shaped design takes 2.4 s, 5.9 s and 11.9 s. Not built.
 
+*Ruled 2026-12-29 (r-d86bbf):* option B is to be built as FDR 0026's
+Design N: the published Noise IK handshake on the cards' P-384 keys, in a
+small fork of the Rust Noise library that adds P-384. Its first step is
+posh#285 and the fork is posh#286. Option C below is worked out in FDR 0026
+as Noise IK carried in chat messages; it was not chosen. A connection that
+is already open answers in about one round trip, but one that must log in
+again costs about what ssh costs.
+
 **C. Send the first message through a chat server (large, mostly not
 posh's).** The client asks the host's agent over XMPP (#281) to start
 `posh-server`; the reply carries the port and the key, encrypted to the
