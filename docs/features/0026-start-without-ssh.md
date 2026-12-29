@@ -116,6 +116,7 @@ contents of sessions.
 |---|---|---|
 | a stranger on the internet who finds the UDP port | send any datagram, from any address | learn that a listener is there; make it do work beyond a hash; use it to amplify traffic to a third party; log in |
 | an on-path observer (sees everything) | record every datagram | learn the session key or the contents, even after a later theft of the host's static key; learn who logs in, **unless** it later steals the host's static key (the leaf and the request are sealed under the ephemeral-static secret only, as in Noise IK); replay a recorded start to any effect |
+| an observer who records now and has a quantum computer later | record every datagram, break X25519 and P-384 later | **not protected until the hybrid post-quantum step.** RESP (or N's msg2) carries posh's transport key itself, so a recorded handshake reveals the key and with it the whole recorded session, not only who logged in. The transport key is the asset at stake. This holds for B and N alike, and for today's ssh bootstrap |
 | an on-path attacker (changes and drops datagrams) | drop, delay, repeat, reorder | anything beyond denying service, which no protocol prevents |
 | whoever controls papi's web server | serve any document | grant a login: the root must carry the cards' signatures, and its version must not go back |
 | a thief of a powered-off client machine | read its disk | log in. This holds only if neither the leaf key nor the holder's intermediate key is on disk; the leaf's is memory only (RFC 0014), the intermediate's is to be confirmed by piggy |
@@ -485,32 +486,52 @@ title Design N: Noise_NK_25519_AESGCM_SHA256 + a P-384 leaf signature in the pay
 participant "posh endpoint" as C
 participant "listener" as L
 note over C: knows the host's static X25519 key\n(bound by its host leaf, from enrollment)
-C -> L : msg1: e, es + encrypted payload\n{ timestamp, session leaf (P-384), intermediate digest,\n  request, P-384 signature over the Noise handshake hash h }\n+ type, index, mac1, mac2, padding (one datagram, about 900 B)
+C -> L : msg1: e, es + encrypted payload\n{ timestamp, session leaf (P-384), intermediate digest,\n  request, P-384 signature over h || hash(rest of payload) }\n+ type, index, mac1, mac2, padding (one datagram, about 900 B)
 note over L: mac1, length, replay and role checks as in B;\nverify chain to a session CA key, and the signature over h
 L -> C : msg2: e, ee + encrypted payload { port, key, listener time }\n(one datagram, about 150 B)
 C -> L : posh UDP transport (unchanged)
 @enduml
 ```
 
-- **Why the signature is over `h`:** at the point the payload is encrypted,
-  Noise's handshake hash covers the host's static key and the client's
-  ephemeral key. A signature over it cannot be lifted onto another ephemeral
-  key or another host. Replay of the whole msg1 is met by B's four rules,
+- **What the signature covers: `h` and the rest of the payload.** At the
+  point the payload is encrypted, Noise's handshake hash `h` covers the
+  host's static key and the client's ephemeral key, so a signature over it
+  cannot be lifted onto another ephemeral key or another host. But `h` does
+  not cover the payload the signature sits in. Signed over `h` alone, the
+  timestamp and request would be protected only by the AEAD under `es`, and
+  anyone who later learned the host's static key (a leaked backup, not a
+  whole compromised host) could decrypt a recorded msg1, put in a fresh
+  timestamp and any request, encrypt it again under the same `e`, and log in.
+  So the leaf signs `h || hash(timestamp, request, intermediate digest)`.
+  (B's signature already covers every field of INIT, the timestamp and
+  request included, and so has no such gap.) Replay of the whole msg1 is met by B's four rules,
   unchanged. Identity hiding is as in B and Noise IK: the payload is under
   `es`, so a later theft of the host's static key reveals recorded identities,
   not session keys (`ee` protects msg2).
 - **What it gives:** B's single round trip and smaller datagrams (msg1 about
   900 B, msg2 about 150 B), and a handshake that is a published, analysed
   pattern with maintained implementations (the `snow` crate in Rust) in place
-  of posh's own composition of HPKE, HKDF and a signature. What posh still
-  adds is small: one signature in the first payload, and the replay rules.
-  A signature inside a Noise payload is a common extension, not part of the
-  Noise specification; the security review still has to look at it.
+  of posh's own composition of HPKE, HKDF and a signature. What posh adds:
+  one signature in the first payload, and the replay rules. A signature
+  inside a Noise payload is a common extension, not part of the Noise
+  specification; the security review still has to look at it, and the two
+  points above (what is signed, and when `h` is read) are exactly where it
+  would look. Whether that review is smaller than B's is a guess.
+- **Not checked: whether `snow` allows it.** The signature needs `h` after
+  the `e` token and before the payload is encrypted. `snow` writes the tokens
+  and the payload in one `write_message` call; `get_handshake_hash()` before
+  that call returns `h` without `e`, and `snow` sets `e` only inside the call
+  (a fixed ephemeral key is offered for tests only). If no supported way
+  exists, posh needs its own NK state machine (small and fully specified,
+  but posh's own code again), a library that exposes `h` between tokens, or
+  the signature in a third message (one more flight). **This must be checked
+  before N is chosen over B**; it is the first task of N's step 1.
 - **What it costs:**
-  - The host's static key is **X25519**, and the host leaf (or an extension
-    in it) must bind an X25519 public key under a P-384 CA. Whether the card
-    root may certify a non-P-384 key at all is part of the operator's
-    question.
+  - The host's static key is **X25519**, and the host leaf must bind it. An
+    X.509 certificate for an X25519 key under a P-384 CA is standard
+    (RFC 8410, key usage `keyAgreement`), so this is a question of policy,
+    not of format: whether the card root may certify a non-P-384 key at all
+    is part of the operator's question.
   - The client's ephemeral key is X25519, so a transport key exchange is
     X25519, not P-384. Ruling r-4106b7 (2026-12-07) agrees to the hybrid
     X25519MLKEM768 for certificates and TLS; papi's rule that new keys be
@@ -522,11 +543,12 @@ C -> L : posh UDP transport (unchanged)
     yet and `snow`'s support is behind a feature flag. B's post-quantum step
     (a hybrid HPKE KEM, RFC 9180 suites) is more settled today. Either way the
     first message grows to two datagrams.
-- **Does it break?** Not that this record has found. The second reader's
-  findings 1 to 14 apply to N exactly as to B (roles, durable replay state,
-  fixed-length first message, pre-authentication parsing, the ssh race), and
-  their answers carry over. It has not had its own adversarial reading yet;
-  posh/kind-pine is asked to read this section before `experimental`.
+- **Does it break?** The second reader's findings 1 to 14 apply to N exactly
+  as to B (roles, durable replay state, fixed-length first message,
+  pre-authentication parsing, the ssh race), and their answers carry over. A
+  third reading of N alone found six more, none fatal; the first two changed
+  the design (what is signed) and its readiness (`snow`), see "A third
+  reading, of Design N".
 
 ## Measurements of the model
 
@@ -681,7 +703,7 @@ security review.
 | round trips to the key | ssh's: many, over TCP | 1 | 1 | 2 |
 | datagrams that must all arrive | — | 1 each way | 1 each way | 1, then 3, then 2, then 1 |
 | key exchange | ssh's | P-384 | X25519 | X25519 (hybrid with ML-KEM in the libraries) |
-| reviewed construction | yes (ssh) | standard parts, posh's composition: needs review | a published pattern plus one signature in the payload: needs a smaller review | yes |
+| reviewed construction | yes (ssh) | standard parts, posh's composition: needs review | a published pattern plus one signature in the payload: needs review; whether a smaller one is a guess, and `snow`'s fit is unchecked | yes |
 | new dependencies | none | P-384, HPKE, X.509 parsing | `snow`, P-384 signatures, X.509 parsing | quinn, rustls, a crypto provider |
 | posh owns authentication | no | yes | yes | yes (with a reviewed protocol) |
 | post-quantum later | ssh's | hybrid HPKE suite: 2 datagrams each way | Noise hybrid extensions, not yet in the specification | in the libraries |
@@ -760,6 +782,19 @@ questions, since it decides between N and B. Also accepted: §9 now says what
 step 1 waits for (a piggy host leaf profile and the root's role marking) and
 what can be built before them; and a leftover "well under a millisecond" was
 removed.
+
+### A third reading, of Design N
+
+posh/kind-pine (2026-12-29, at `0b614c18`), six findings, none fatal:
+
+| # | severity | finding | answer |
+|---|---|---|---|
+| 1 | medium-high | Signed over `h` alone, the timestamp and request are protected only by the AEAD under `es`; a later theft of the host's static key lets a recorded msg1 be re-stamped and re-used for a fresh login with any request. | Accepted. The leaf signs `h` and a hash of the rest of the payload. B already signs every field, so it has no such gap. |
+| 2 | medium | `snow` may not expose `h` after `e` and before the payload, so "what posh adds is small" was a guess. | Accepted. Marked unchecked, with the three ways out; it must be checked before N is chosen over B. |
+| 3 | medium | Harvest now, decrypt later: the handshake carries the transport key itself, so a future quantum computer reveals recorded sessions, not only identities. | Accepted. A row in §2 for B and N alike. |
+| 4 | low | An X.509 certificate for an X25519 key under a P-384 CA is standard (RFC 8410). | Accepted; the question is policy only. |
+| 5 | low | "A smaller review" is a guess. | Accepted; now said so. |
+| 6 | — | N and B differ only by variance on the model. | Agreed. |
 
 ## References
 
