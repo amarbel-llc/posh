@@ -39,6 +39,17 @@ rust-crap = { git = "https://code.linenisgreat.com/crap.git", rev = "3d0b855e695
 # anonymously at eval; flake.lock is the rev pin) and a gitignored symlink
 # populates for the dev-loop — so no cargo git fetch / outputHashes is needed.
 galapagos = { path = "../../vendor/galapagos/v2-rust" }
+# The Noise handshake for starting a session without ssh (FDR 0026, ruling
+# r-d86bbf): posh's own copy of snow with P-384 added (third_party/snow,
+# posh#286), never the published crate (tests/supply_chain_snow.rs checks it).
+# Not used yet; posh#285 builds the handshake on it.
+snow = { path = "../../third_party/snow", default-features = false, features = [
+    "std",
+    "use-p384",
+    "use-aes-gcm",
+    "use-sha2",
+    "use-getrandom",
+] }
 
 [build-dependencies]
 # Shared version + git-sha flow-out (github #71). See eng-versioning(7).

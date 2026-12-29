@@ -593,19 +593,19 @@ use XMPP as a bootstrap protocol". What was found, read on 2026-12-29:
 | does the Noise specification define P-384? | **not the specification itself:** revision 34 (the current one on noiseprotocol.org) names only 25519 and 448 as DH functions, and states the requirement on any DH function generically (§4.1: the Gap-DH problem must be unsolvable) | https://noiseprotocol.org/noise.html §4.1, §12 |
 | **has a version with P-384 come out?** | **yes, as a working document, not a revision of the specification:** "MLKEM for Noise" (`NoiseMLKEM.md`) in the Noise project's own repository `noiseprotocol/noise_update` names **"P384" and "P521" as Noise DH functions**: RFC 6090 x-coordinate only, 48 and 66 bytes, invalid keys abort the handshake. The repository has 19 commits and no release; the document's dates could not be read today (GitHub's API timed out) | https://github.com/noiseprotocol/noise_update/blob/main/NoiseMLKEM.md |
 | **does it support post-quantum?** | **yes, in the same document:** an `mlkem` modifier that replaces DH tokens with KEM tokens (`ekem`, `skem`), for ML-KEM-768 or ML-KEM-1024 (FIPS 203), alone or as a hybrid with a DH function written after it, e.g. `MLKEM768+P384`. IK becomes `IKnoss+mlkem` (`-> e, skem, s` then `<- ekem, skem`). Its acknowledgements name post-quantum WireGuard and PQNoise | the same document |
-| does a Noise library implement P-384? | **not `snow`.** Its current version (0.10.3, main branch) has 25519 and 448, and P-256 and **P-521** behind the features `use-p256` and `use-p521`; its P-521 code cites `NoiseMLKEM.md` for the encoding. **P-384 is missing** | `snow` `src/params/mod.rs`, `src/resolvers/default.rs`, `Cargo.toml` |
-| does `snow` implement the `mlkem` modifier? | **no.** Its handshake modifiers are `psk` and `fallback` only; there is no KEM token | `snow` `src/params/patterns.rs` |
+| does a Noise library implement P-384? | **not `snow`.** Its latest release, 0.10.3, has 25519 and P-256 (`use-p256`, SEC1 uncompressed, 65 bytes); Curve448 resolves to nothing. Its unreleased main branch adds **P-521**, whose code cites `NoiseMLKEM.md` for the x-only encoding. **P-384 is in neither** | `snow` main: `src/params/mod.rs`, `src/resolvers/default.rs`; the 0.10.3 release as posh copied it (`third_party/snow`) |
+| does `snow` implement the `mlkem` modifier? | **no.** Main's handshake modifiers are `psk` and `fallback`. The 0.10.3 release also has `hfs` (Kyber1024 through pqcrypto, after the Noise HFS draft), which main no longer has. Neither has the `mlkem` modifier | `snow` main `src/params/patterns.rs`; 0.10.3 `src/params/patterns.rs` |
 | does `snow`'s DH plug in? | **yes, at the resolver:** `CryptoResolver::resolve_dh` returns a boxed `Dh` (the trait each curve implements). But the curve is chosen by name through a closed enum `DHChoice`, so a new curve needs a change to `snow`, not only a resolver outside it | `snow` `src/resolvers/default.rs`, `src/params/mod.rs` |
 
 **A fork of `snow` for P-384 is small, and at a stable edge.** `snow`'s P-521
-support (the closest neighbour, same document, same encoding rules) is a
-struct with `Dh` implemented over the RustCrypto `p521` crate, about 90 lines,
-a known-answer test and an invalid-key test of about 70 lines, a `DHChoice`
-variant, one line in its parser and a cargo feature. P-384 is the same with
-the `p384` crate and 48 bytes (an estimate from reading the P-521 code, not a
-count of a written patch). The handshake code does not change. It follows a
-published Noise name and encoding, so it is the kind of patch upstream may
-take; whether it would is not known. The protocol name is
+support on its main branch (the closest neighbour, same document, same
+encoding rules) is a struct with `Dh` implemented over the RustCrypto `p521`
+crate, about 90 lines, a known-answer test and an invalid-key test of about
+70 lines, a `DHChoice` variant, one line in its parser and a cargo feature.
+P-384 is the same with the `p384` crate and 48 bytes, on top of the 0.10.3
+release. The handshake code does not change. Following the operator's word
+(2026-12-29), the change is not offered to `snow`'s authors; posh keeps it
+(posh#286, `third_party/snow/POSH.md`). The protocol name is
 `Noise_IK_P384_AESGCM_SHA512`.
 
 **What the fork does to "a studied protocol".** The pattern, its tokens and
@@ -947,9 +947,10 @@ the way: Noise can run on P-384 in a small fork of `snow`.
 1. **Which design:** N on P-384 (Noise IK in a fork of `snow` that adds
    P-384), B, Q, C (through chat), or neither for now (ADR 0010's option A
    first).
-2. **May posh carry that fork** (a third NIST curve beside the two `snow`
-   already has, offered upstream)? Or, instead, allow X25519 on its own and
-   use `snow` unchanged?
+2. **May posh carry that fork** (a NIST curve beside the P-256 that `snow`
+   0.10.3 has, and the P-521 on its main branch)? Or, instead, allow X25519
+   on its own and use `snow` unchanged? (Ruled: posh carries it, and does
+   not offer it to `snow`'s authors.)
 3. **Whether to build the chosen design's first step** now (testable with
    test keys; real use waits for piggy and papi), or after option A is
    measured.
@@ -966,8 +967,8 @@ the way: Noise can run on P-384 in a small fork of `snow`.
 P-384, its first step now, post-quantum (`IKpsk2`) as step 2. It keeps
 P-384 only, uses a studied handshake through its library's ordinary API,
 follows the curve encoding the Noise project's own working document gives
-P-384, and the fork is one `Dh` implementation of the shape `snow` already
-has for P-521. B stays the fallback if the fork turns out larger than that.
+P-384, and the fork is one `Dh` implementation of the shape `snow`'s main
+branch has for P-521. B stays the fallback if the fork turns out larger than that.
 C carries the same two messages and is worth building second, for hosts that
 must not listen, not first, because its cold path costs what ssh costs.
 
@@ -1060,9 +1061,12 @@ hybrid).
   - The Noise Protocol Framework, revision 34: https://noiseprotocol.org/noise.html
   - "MLKEM for Noise", the Noise project's working document (no release;
     its dates were not read): https://github.com/noiseprotocol/noise_update/blob/main/NoiseMLKEM.md
-  - `snow` (Rust), main branch, version 0.10.3: https://github.com/mcginty/snow
+  - `snow` (Rust), main branch: https://github.com/mcginty/snow
     (`src/params/mod.rs`, `src/params/patterns.rs`, `src/resolvers/default.rs`,
-    `src/handshakestate.rs`, `Cargo.toml`)
+    `src/handshakestate.rs`, `Cargo.toml`); and its latest release, 0.10.3,
+    from crates.io (https://static.crates.io/crates/snow/snow-0.10.3.crate,
+    copied unchanged into `third_party/snow` with its checksum). The two
+    differ: main has P-521 and no `hfs`, 0.10.3 the reverse.
   - libp2p's Noise specification: https://github.com/libp2p/specs/blob/master/noise/README.md
   - WireGuard's protocol page: https://www.wireguard.com/protocol/
 - Not read, so not relied on: PQNoise (the paper), Rosenpass, and the Noise

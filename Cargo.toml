@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
-members = ["crates/posh-build", "crates/posh-term", "crates/posh-proto", "crates/posh", "crates/poshterity"]
+members = ["crates/posh-build", "crates/posh-term", "crates/posh-proto", "crates/posh", "crates/poshterity", "third_party/snow"]
+# third_party/snow (posh#286) is a member so that `cargo test --workspace`
+# runs its tests, upstream's and posh's P-384 ones, in the gate.
 # crates/posh path-deps vendor/galapagos/v2-rust (RFC 0007), which resolves
 # inside this workspace root's directory tree — so without this exclude, Cargo
 # implicitly treats it as a workspace member, pulling its lib+tests into
