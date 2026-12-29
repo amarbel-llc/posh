@@ -38,5 +38,8 @@
     # Prose is out of scope for code formatters.
     "*.md"
     "flake.lock"
+    # Upstream source kept as released (posh#286): never reformatted, so
+    # posh's own change to it stays one commit that reads by itself.
+    "third_party/**"
   ];
 }
