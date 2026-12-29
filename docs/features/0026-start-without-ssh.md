@@ -100,7 +100,7 @@ shape.
 | piggy's minted keys (RFC 0014) | **yes, where it runs** | A leaf key that lives only in the holder's memory and is not exportable. What matters as much is where the holder's **intermediate** key lives, since it issues leaves with no card; piggy-ca(1) says a holder restart loses its keys, which suggests memory only, but that is to be confirmed by piggy (below). |
 | piggy's signed acts (RFC 0013/0016) | **yes, for revocation** | A withdrawal act names an intermediate or leaf by digest. piggy says where verifiers obtain revocations "is the consumers' concern": this record names a place (§3). |
 | markl-id (every key, signature and digest names its algorithm) | **yes** | On the wire in a compact binary form (§6). |
-| Noise (IK, NK) | **B takes the shape; Design N takes the protocol** | One round trip, the initiator knows the responder's static key, the initiator's identity is encrypted. Noise defines only Curve25519 and Curve448 for DH, so with P-384 for the exchange posh would be inventing a suite (B uses HPKE instead). With X25519 for the exchange and the P-384 card chain as the identity, standard Noise NK works as it is: Design N. |
+| Noise (IK, NK) | **B takes the shape; Design N takes the protocol** | One round trip, the initiator knows the responder's static key, the initiator's identity is encrypted. Noise defines only Curve25519 and Curve448 for DH, so with P-384 for the exchange posh would be inventing a suite (B uses HPKE instead). With X25519 for the exchange and the P-384 card chain as the identity, standard Noise IK works as it is, the leaf signing the client's X25519 key (as libp2p does): Design N. |
 | HPKE (RFC 9180) | **yes, as the building block of Design B** | A reviewed, standard "encrypt to a static public key" with named, replaceable KEM, KDF and AEAD identifiers, including DHKEM(P-384) and post-quantum KEMs. |
 | WireGuard | **the ideas, not the software** | One round trip; a timestamp that must grow per peer, against replay (TAI64N); `mac1` keyed by the responder's public key, so a stranger gets silence; a cookie reply under load. The software is not reused: it is Curve25519 only, works at the IP layer and needs root. |
 | QUIC with TLS 1.3 (RFC 9000/9001), DTLS 1.3 | **Design Q** | Reviewed and complete, with mutual X.509 certificates. Costs more round trips and datagrams (measured below). |
@@ -474,66 +474,99 @@ exchange are separate: the exchange can be standard Noise over X25519, while
 the identity stays the P-384 session leaf under the card root, signed over
 the Noise handshake hash and carried inside Noise's encrypted payload.
 
-**The pattern is Noise NK, not IK.** IK needs the client to have a static
-X25519 key, and the card root cannot certify one (its leaves are P-384). In
-NK the client is anonymous to Noise and known to the host only through the
-leaf and the signature in the payload; the host's static key is known to the
-client beforehand, as in B.
+**The pattern is Noise IK, unmodified, and the leaf signs the client's
+X25519 key, not the handshake.** This is the second version of N, after two
+readings (below). The client makes a fresh X25519 key pair, kept only in the
+endpoint's memory, for as long as its session leaf lives. The P-384 leaf
+signs one short statement once: "this X25519 key, for posh, valid until T".
+The leaf and the statement travel in the encrypted payload of Noise's first
+message; Noise itself proves that the client holds the X25519 key (`ss`), and
+the host checks that the key in the statement is the static key Noise has just
+authenticated (`get_remote_static()`).
+
+This is how libp2p binds its identity keys to Noise (checked in its
+noise-libp2p specification, r5: the identity key signs
+`"noise-libp2p-static-key:" || the Noise static key`, carried in the
+handshake payload), with two differences: libp2p uses XX (three messages) and
+dropped IK as not worth its complexity; posh needs IK's single round trip.
 
 ```plantuml
 @startuml
-title Design N: Noise_NK_25519_AESGCM_SHA256 + a P-384 leaf signature in the payload
+title Design N: Noise_IK_25519_AESGCM_SHA256, the client's X25519 key signed by its P-384 leaf
 participant "posh endpoint" as C
 participant "listener" as L
-note over C: knows the host's static X25519 key\n(bound by its host leaf, from enrollment)
-C -> L : msg1: e, es + encrypted payload\n{ timestamp, session leaf (P-384), intermediate digest,\n  request, P-384 signature over h || hash(rest of payload) }\n+ type, index, mac1, mac2, padding (one datagram, about 900 B)
-note over L: mac1, length, replay and role checks as in B;\nverify chain to a session CA key, and the signature over h
-L -> C : msg2: e, ee + encrypted payload { port, key, listener time }\n(one datagram, about 150 B)
+note over C: knows the host's static X25519 key (bound by its host leaf);\nholds an X25519 key pair in memory, and the leaf's statement:\n"this X25519 key, for posh, until T", signed by the leaf
+C -> L : msg1: e, es, s, ss + encrypted payload\n{ session leaf, intermediate digest, statement + its signature,\n  timestamp, request }\n+ type, index, mac1, mac2, padding (one datagram, 1150 B padded)
+note over L: mac1, length, replay and role checks as in B;\nchain to a session CA key; statement signature;\nkey in the statement == Noise's remote static key
+L -> C : msg2: e, ee, se + encrypted payload { port, key, listener time }\n(one datagram, about 120 B)
 C -> L : posh UDP transport (unchanged)
 @enduml
 ```
 
-- **What the signature covers: `h` and the rest of the payload.** At the
-  point the payload is encrypted, Noise's handshake hash `h` covers the
-  host's static key and the client's ephemeral key, so a signature over it
-  cannot be lifted onto another ephemeral key or another host. But `h` does
-  not cover the payload the signature sits in. Signed over `h` alone, the
-  timestamp and request would be protected only by the AEAD under `es`, and
-  anyone who later learned the host's static key (a leaked backup, not a
-  whole compromised host) could decrypt a recorded msg1, put in a fresh
-  timestamp and any request, encrypt it again under the same `e`, and log in.
-  So the leaf signs `h || hash(timestamp, request, intermediate digest)`.
-  (B's signature already covers every field of INIT, the timestamp and
-  request included, and so has no such gap.) Replay of the whole msg1 is met by B's four rules,
-  unchanged. Identity hiding is as in B and Noise IK: the payload is under
-  `es`, so a later theft of the host's static key reveals recorded identities,
-  not session keys (`ee` protects msg2).
-- **What it gives:** B's single round trip and smaller datagrams (msg1 about
-  900 B, msg2 about 150 B), and a handshake that is a published, analysed
-  pattern with maintained implementations (the `snow` crate in Rust) in place
-  of posh's own composition of HPKE, HKDF and a signature. What posh adds:
-  one signature in the first payload, and the replay rules. A signature
-  inside a Noise payload is a common extension, not part of the Noise
-  specification; the security review still has to look at it, and the two
-  points above (what is signed, and when `h` is read) are exactly where it
-  would look. Whether that review is smaller than B's is a guess.
-- **Not checked: whether `snow` allows it.** The signature needs `h` after
-  the `e` token and before the payload is encrypted. `snow` writes the tokens
-  and the payload in one `write_message` call; `get_handshake_hash()` before
-  that call returns `h` without `e`, and `snow` sets `e` only inside the call
-  (a fixed ephemeral key is offered for tests only). If no supported way
-  exists, posh needs its own NK state machine (small and fully specified,
-  but posh's own code again), a library that exposes `h` between tokens, or
-  the signature in a third message (one more flight). **This must be checked
-  before N is chosen over B**; it is the first task of N's step 1.
+- **Checked against `snow`'s source** (`src/handshakestate.rs` on its main
+  branch, read 2026-12-29): the initiator's `write_message(payload, ...)`
+  writes the pattern's tokens and then encrypts the payload in one call, which
+  is all IK's first message needs. After `read_message`, the responder's
+  `get_remote_static()` returns the initiator's static key. Nothing reads the
+  handshake hash in the middle of a message, so no state machine of posh's
+  own is needed. (The same reading confirms the third reading's finding 2 on
+  the earlier NK version: `e` is generated inside `write_message`, so `h`
+  after `e` is not reachable through the normal API.)
+- **The timestamp and request are bound by IK itself**: the payload is
+  encrypted under keys that mix `es` and `ss`, so only the holder of the
+  client's X25519 private key (or of the host's, see below) can produce it.
+- **Size:** `e` 32 B, encrypted `s` 48 B, payload about 860 B (leaf 550,
+  intermediate digest 34, statement about 60 and its signature 96, timestamp
+  12, request 50, tag 16), and about 40 B of type, index, `mac1` and `mac2`:
+  about 980 B, padded to 1150. msg2 is about 120 B. One datagram each way, the
+  shape measured for B and the NK version (the same as B within variance), so
+  it was not measured again.
+- **What a thief of the host's static key can do: forge a first message to
+  that host.** The Noise specification (§7.7) rates IK's first payload
+  "sender authentication vulnerable to key-compromise impersonation": with
+  the host's private key, `es` and `ss` can be computed for any claimed client
+  key. The thief can take a recorded leaf and statement, put in a fresh
+  timestamp and any request, and the listener accepts it. What the thief does
+  **not** get is the session: msg2 is encrypted under `se`, which needs the
+  real client's X25519 private key or the host's fresh ephemeral, so the thief
+  never learns the port and key. B's signed INIT does not have even this
+  much: there a thief of the host's key can read INITs but cannot forge one.
+  So under N **nothing the listener does for a request may be harmful before
+  the client has proved, with its first transport packet, that it read
+  msg2**: starting the shell, or attaching to a session, waits for that
+  packet, and an unattached `posh server agent` exits after its connect
+  timeout. With that rule the forgery buys spawned processes that exit
+  unused, bounded by the per-source bucket and the cookie.
+- **On another host the thief gains nothing:** a first message to another
+  host needs `ss` with that host's static key, so either that host's private
+  key or the client's.
+- **The client's X25519 key lives in posh's memory, not piggy's holder.** It
+  is outside the holder's protection (RFC 0014's non-exportable keys), so a
+  thief of the running client machine can read it from the endpoint's memory.
+  That gives no more than the holder itself would: a login until the
+  statement's `T`, which is never later than the leaf's expiry (hours), or
+  until the intermediate is revoked. It is never written to disk (libp2p's
+  specification asks the same of its Noise static keys).
+
+- **Replay and identity hiding:** replay of a whole msg1 is met by B's four
+  rules, unchanged. Identity hiding is as in B: the payload is under `es` and
+  `ss`, so a later theft of the host's static key reveals recorded
+  identities, not session keys (`ee` and `se` protect msg2).
+- **What it gives:** B's single round trip and smaller datagrams, and a
+  handshake that is a published, analysed pattern used through its library's
+  ordinary API, in place of posh's own composition of HPKE, HKDF and a
+  signature. What posh adds: the signed statement (libp2p's construction) and
+  the replay rules. The security review still has to look at both, and at the
+  KCI rule above; whether that review is smaller than B's is a judgement, not
+  a measurement.
 - **What it costs:**
   - The host's static key is **X25519**, and the host leaf must bind it. An
     X.509 certificate for an X25519 key under a P-384 CA is standard
     (RFC 8410, key usage `keyAgreement`), so this is a question of policy,
     not of format: whether the card root may certify a non-P-384 key at all
     is part of the operator's question.
-  - The client's ephemeral key is X25519, so a transport key exchange is
-    X25519, not P-384. Ruling r-4106b7 (2026-12-07) agrees to the hybrid
+  - The client's static and ephemeral keys are X25519, so the key exchange
+    is X25519, not P-384. Ruling r-4106b7 (2026-12-07) agrees to the hybrid
     X25519MLKEM768 for certificates and TLS; papi's rule that new keys be
     P-384 only covers, as far as this record can tell, the card's own keys.
     Which holds for a transport's exchange is not settled; see the
@@ -546,9 +579,11 @@ C -> L : posh UDP transport (unchanged)
 - **Does it break?** The second reader's findings 1 to 14 apply to N exactly
   as to B (roles, durable replay state, fixed-length first message,
   pre-authentication parsing, the ssh race), and their answers carry over. A
-  third reading of N alone found six more, none fatal; the first two changed
-  the design (what is signed) and its readiness (`snow`), see "A third
-  reading, of Design N".
+  third reading of the NK version found six more, none fatal; its first two
+  (what is signed, and `snow`'s fit) led to this IK version, which ronald
+  proposed, see "A third reading, of Design N" and "A fourth reading". The
+  IK version itself has not had an adversarial reading yet; it is owed before
+  `experimental`.
 
 ## Measurements of the model
 
@@ -567,7 +602,7 @@ Measured 2026-12-29, 30 trials per row, rate 50 kbit, no failure in any row
 | design (flights) | 500 ms / 10 % | 1 s / 30 % | 2 s / 50 % |
 |---|---|---|---|
 | B, one round trip (`1x1000,1x300`) | median 0.7 s, p90 1.7 s | median 2.2 s, p90 4.3 s, max 7.4 s | median 3.3 s, p90 11.4 s |
-| N, Noise NK (`1x900,1x150`) | median 0.7 s, p90 1.7 s | median 2.2 s, p90 4.3 s, max 6.3 s | median 4.2 s, p90 7.4 s, max 17.6 s |
+| N, Noise (`1x900,1x150`; measured as the NK version, the IK version has the same shape) | median 0.7 s, p90 1.7 s | median 2.2 s, p90 4.3 s, max 6.3 s | median 4.2 s, p90 7.4 s, max 17.6 s |
 | B, INIT sent twice (`dup` 2) | — | — | median 3.2 s, p90 5.4 s, max 7.4 s |
 | B under load, with the cookie (`1x1000,1x80,1x1000,1x300`) | — | median 4.5 s, p90 6.5 s | — |
 | B, post-quantum hybrid (`2x1150,2x1150`) | median 1.7 s, p90 2.3 s | median 2.8 s, p90 4.6 s | median 6.5 s, p90 9.7 s |
@@ -669,8 +704,9 @@ since both recipes shape the link the same way.
 3. The endpoint: if enrolled and holding a leaf, the handshake instead of the
    ssh bootstrap, with ssh raced as §8 says.
 
-The same three parts make Design N's step 1, with Noise NK (the `snow` crate)
-in place of HPKE.
+The same three parts make Design N's step 1, with Noise IK (the `snow` crate)
+in place of HPKE, and one rule more: no shell starts and no session is
+attached before the client's first transport packet (§ Design N, KCI).
 
 **What step 1 waits for.** Two things do not exist yet: a piggy profile for
 host leaves (the session hierarchy cannot issue them), and a way for the root
@@ -696,14 +732,14 @@ security review.
 
 ## Comparison
 
-| | A: ssh, rarely (ADR 0010) | B: posh handshake | N: Noise NK + card identity | Q: QUIC + mutual TLS |
+| | A: ssh, rarely (ADR 0010) | B: posh handshake | N: Noise IK + card identity | Q: QUIC + mutual TLS |
 |---|---|---|---|---|
 | ssh needed | first join after a reboot | enrollment only | enrollment only | enrollment only |
 | card needed per join | ssh's own rules | no (holder, weekly tap) | no (holder, weekly tap) | no (holder, weekly tap) |
 | round trips to the key | ssh's: many, over TCP | 1 | 1 | 2 |
 | datagrams that must all arrive | — | 1 each way | 1 each way | 1, then 3, then 2, then 1 |
 | key exchange | ssh's | P-384 | X25519 | X25519 (hybrid with ML-KEM in the libraries) |
-| reviewed construction | yes (ssh) | standard parts, posh's composition: needs review | a published pattern plus one signature in the payload: needs review; whether a smaller one is a guess, and `snow`'s fit is unchecked | yes |
+| reviewed construction | yes (ssh) | standard parts, posh's composition: needs review | a published pattern through its library's normal API, plus libp2p's signed-key statement: needs review; first message open to KCI by a thief of that host's key | yes |
 | new dependencies | none | P-384, HPKE, X.509 parsing | `snow`, P-384 signatures, X.509 parsing | quinn, rustls, a crypto provider |
 | posh owns authentication | no | yes | yes | yes (with a reviewed protocol) |
 | post-quantum later | ssh's | hybrid HPKE suite: 2 datagrams each way | Noise hybrid extensions, not yet in the specification | in the libraries |
@@ -738,12 +774,15 @@ them.
    still cold).
 3. **Whether to build the chosen design's first step** now (testable with test
    keys; real use waits for piggy and papi), or after option A is measured.
-**Recommendation (2026-12-29, after the third reading):** Design B, its first
-step now. N is as fast, but it needs an exception to the P-384-only rule and
-has an unchecked fit with its library (third reading, finding 2), which could
-send posh back to writing its own state machine. B needs neither. Choose N
-instead only if the operator wants X25519 allowed for key exchange anyway;
-then check `snow` first.
+
+**Recommendation (2026-12-29, after the fourth reading):** Design N (Noise
+IK), its first step now, if the operator allows X25519 on its own for key
+exchange. It is as fast as B, runs a studied handshake through its library's
+normal API (checked in `snow`'s source), and leaves posh to write only the
+signed-key statement and the replay rules. Its one weakness against B, a
+first message that a thief of that host's key can forge, is made harmless by
+starting nothing before the client's first transport packet. If the operator
+does not allow X25519 on its own, Design B.
 
 4. **Intermediate lifetime:** seven days (a thief of a running laptop keeps
    access up to a week, unless revoked) or one day (a card tap a day).
@@ -782,8 +821,9 @@ the security review that `experimental` requires.
 
 circus/proud-hickory/ronald (2026-12-29, at `f35db8f8`) found that one design
 was missing: standard Noise with X25519 for the exchange and the P-384 card
-chain as the identity. Accepted: it is Design N above (Noise NK rather than
-IK, because the card root cannot certify an X25519 client key), measured in
+chain as the identity. Accepted: it became Design N (first as Noise NK,
+because the card root cannot certify an X25519 client key; then as Noise IK
+after the fourth reading), measured in
 the model, and the X25519 question moved to the front of the operator's
 questions, since it decides between N and B. Also accepted: §9 now says what
 step 1 waits for (a piggy host leaf profile and the root's role marking) and
@@ -802,6 +842,25 @@ posh/kind-pine (2026-12-29, at `0b614c18`), six findings, none fatal:
 | 4 | low | An X.509 certificate for an X25519 key under a P-384 CA is standard (RFC 8410). | Accepted; the question is policy only. |
 | 5 | low | "A smaller review" is a guess. | Accepted; now said so. |
 | 6 | — | N and B differ only by variance on the model. | Agreed. |
+
+### A fourth reading: Design N as Noise IK
+
+circus/proud-hickory/ronald (2026-12-29, at `12bb2f3c`) proposed that both
+reasons against N could be avoided: let the leaf sign the client's X25519 key,
+as libp2p does, and use Noise IK unchanged. Checked and accepted, and Design N
+is now that:
+
+| ronald's check | result |
+|---|---|
+| a library does IK with a payload in msg1 through its normal API, and gives the host the sender's static key | yes: `snow`'s `write_message` and `get_remote_static()`, read in its source |
+| it still fits 1150 B | yes, about 980 B before padding |
+| what a thief of the host's key can do | forge a first message to that host (IK's known KCI property, Noise §7.7), but not read msg2 or get the session; so a request may do nothing harmful until the first transport packet proves the client read msg2. Nothing on another host |
+| the X25519 key in posh's memory | no more than a thief of the running client already has, bounded by the leaf's lifetime; never on disk |
+| libp2p does this | yes, in its noise-libp2p specification r5, with XX rather than IK |
+
+With this, N needs no state machine of posh's own, and the recommendation is
+N, if the operator allows X25519 on its own (r-4106b7 accepts it only inside a
+hybrid).
 
 ## References
 
