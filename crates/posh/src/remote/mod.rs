@@ -18,6 +18,9 @@ pub mod connect_progress;
 pub mod crypto;
 pub mod datagram;
 pub mod diag;
+/// The canonical identity of an ssh destination, for the mux endpoint key
+/// (posh#293).
+pub(crate) mod endpoint_name;
 /// Local TCP port forwarding (FDR 0023): the `-L` grammar, the RFC 0017
 /// `forward` channel payload and stream engine, and the TCP socket pump the
 /// mux daemon and its remote peer splice into their loops.

@@ -3411,6 +3411,28 @@ debug-posh-net peer port="60001":
     echo "== host UDP error counters =="
     nstat -a -s -z 2>/dev/null | grep -i udp || true
 
+# Time the two lookups the mux endpoint key now makes before an open
+# (posh#293): `ssh -G <name>` and the resolver's canonical-name lookup
+# (getent ahosts, the same getaddrinfo path). Prints milliseconds per run for
+# each name, so the added open time is a number on the issue, not a guess.
+# Try a name that resolves (localhost), one that never does (x.invalid), and,
+# off the network, any name. The key falls back to the typed name if a lookup
+# passes 1000 ms. Read-only. Usage: just debug-endpoint-name-time localhost x.invalid
+#
+# time the lookups behind the canonical mux endpoint key
+[group("debug")]
+debug-endpoint-name-time +names:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    ms() { echo $(( ( ${EPOCHREALTIME/./} - $1 ) / 1000 )); }
+    for name in {{ names }}; do
+      for run in 1 2 3; do
+        t=${EPOCHREALTIME/./}; ssh -G -- "$name" >/dev/null 2>&1; g=$(ms "$t")
+        t=${EPOCHREALTIME/./}; getent ahosts "$name" >/dev/null 2>&1; r=$(ms "$t")
+        echo "$name run $run: ssh -G ${g} ms, resolver ${r} ms"
+      done
+    done
+
 # Quantify the real loss+latency on the direct Tailscale path to a roaming peer
 # (the wireguard tunnel that carries posh's UDP) with ICMP, and report THIS host's
 # NAT/firewall posture via `tailscale netcheck`: UDP reachability, hard-NAT

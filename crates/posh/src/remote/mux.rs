@@ -17,6 +17,7 @@ use crate::remote::agent::{AgentChannelMux, AgentClient};
 use crate::remote::caps;
 use crate::remote::channel;
 use crate::remote::datagram::{Connection, Family};
+use crate::remote::endpoint_name;
 use crate::remote::forward;
 use crate::remote::sync::{self, AgentRecord, RecordKind, HEARTBEAT_INTERVAL};
 use crate::util::{self, now_ms, Result};
@@ -48,6 +49,33 @@ pub fn dest_key(user: Option<&str>, host: &str, family: Family, port_range: Opti
         key.push_str(&sanitize_id(range));
     }
     key
+}
+
+/// The endpoint key for a typed `[user@]host` (posh#293): the canonical
+/// identity (user, fully qualified name, port, a digest of the settings that
+/// change where or how the connection goes) when `ssh -G` and the system
+/// resolver answer within [`endpoint_name::LOOKUP_BOUND`], so every spelling
+/// of one machine shares one endpoint; otherwise the typed name, exactly as
+/// before — doubt splits, never merges. Family and port range suffix both.
+pub fn endpoint_key(dest: &str, family: Family, port_range: Option<&str>) -> String {
+    let canon = endpoint_name::lookup_cached(dest);
+    endpoint_key_from(dest, canon.as_ref(), family, port_range)
+}
+
+/// The pure assembly behind [`endpoint_key`].
+fn endpoint_key_from(
+    dest: &str,
+    canon: Option<&endpoint_name::Canon>,
+    family: Family,
+    port_range: Option<&str>,
+) -> String {
+    match canon {
+        Some(c) => dest_key(Some(&c.user), &c.host_slug(), family, port_range),
+        None => {
+            let (user, host) = split_dest(dest);
+            dest_key(user, host, family, port_range)
+        }
+    }
 }
 
 /// `<base>/mux/` under the same base-dir resolution as session sockets
@@ -1672,8 +1700,7 @@ fn establish_wire(dest: &str, family: Family, port_range: Option<String>) -> Res
 /// The endpoint's bootstrap tail: `posh-server agent --client-id <id>`, the
 /// id made per endpoint ([`endpoint_client_id`]).
 fn agent_tail(dest: &str, family: Family, port_range: Option<&str>) -> Vec<String> {
-    let (user, host) = split_dest(dest);
-    let key = dest_key(user, host, family, port_range);
+    let key = endpoint_key(dest, family, port_range);
     let id = match mux_dir() {
         Ok(dir) => endpoint_client_id(&client_id(), &dir, &key),
         Err(_) => client_id(),
@@ -1740,8 +1767,7 @@ pub fn seed_cold_endpoint(
     port_range: Option<&str>,
     takeover: &mut crate::remote::connect_progress::Takeover,
 ) -> Result<Option<SeededEndpoint>> {
-    let (user, host) = split_dest(dest);
-    let key = dest_key(user, host, family, port_range);
+    let key = endpoint_key(dest, family, port_range);
     if UnixStream::connect(mux_socket_path(&key)?).is_ok() {
         return Ok(None);
     }
@@ -3303,8 +3329,7 @@ pub fn ensure_mux(req: EndpointRequest) -> Result<MuxHandle> {
         agent_source,
         seed,
     } = req;
-    let (user, host) = split_dest(&dest);
-    let key = dest_key(user, host, family, port_range.as_deref());
+    let key = endpoint_key(&dest, family, port_range.as_deref());
     let dir = mux_dir()?;
     let mut seed = seed;
     let mut spawn = |k: &str| {
@@ -3320,6 +3345,9 @@ pub fn ensure_mux(req: EndpointRequest) -> Result<MuxHandle> {
         )
     };
     let handle = ensure_mux_conn(&dir, &key, &mut spawn, HELLO_TIMEOUT)?;
+    // The endpoint may be on its §6 variant socket: the spelling belongs to
+    // the socket the handle actually reached.
+    note_spelling(&mux_socket_path_in(&dir, handle.key()), &dest);
     if let Some(warning) = source_warning(
         handle.key(),
         handle.endpoint_source(),
@@ -3465,8 +3493,7 @@ pub fn ensure_forwards(req: EndpointRequest, specs: &[forward::ForwardSpec]) -> 
         agent_source,
         seed,
     } = req;
-    let (user, host) = split_dest(&dest);
-    let key = dest_key(user, host, family, port_range.as_deref());
+    let key = endpoint_key(&dest, family, port_range.as_deref());
     let dir = mux_dir()?;
     let mut seed = seed;
     let mut spawn = |k: &str| {
@@ -3568,8 +3595,7 @@ pub fn keep_new(req: EndpointRequest, duration_ms: u64) -> Result<KeepOutcome> {
         agent_source,
         seed,
     } = req;
-    let (user, host) = split_dest(&dest);
-    let key = dest_key(user, host, family, port_range.as_deref());
+    let key = endpoint_key(&dest, family, port_range.as_deref());
     let dir = mux_dir()?;
     let mut seed = seed;
     let mut spawn = |k: &str| {
@@ -3656,8 +3682,7 @@ pub fn seed_cold_endpoint_foreground(
     family: Family,
     port_range: Option<&str>,
 ) -> Result<Option<SeededEndpoint>> {
-    let (user, host) = split_dest(dest);
-    let key = dest_key(user, host, family, port_range);
+    let key = endpoint_key(dest, family, port_range);
     if UnixStream::connect(mux_socket_path(&key)?).is_ok() {
         return Ok(None);
     }
@@ -3801,8 +3826,12 @@ fn mux_ls_in(dir: &Path) -> Result<String> {
     }
     let mut out = String::new();
     for key in keys {
-        match probe_endpoint(&mux_socket_path_in(dir, &key)) {
-            Ok(line) => out.push_str(&line),
+        let sock = mux_socket_path_in(dir, &key);
+        match probe_endpoint(&sock) {
+            Ok(line) => {
+                out.push_str(line.trim_end_matches('\n'));
+                out.push_str(&ls_annotation(&sock));
+            }
             Err(e) => out.push_str(&format!("mux {key}: stale ({e})")),
         }
         out.push('\n');
@@ -3813,6 +3842,55 @@ fn mux_ls_in(dir: &Path) -> Result<String> {
 /// `<key>.dest` beside `<key>.sock`: the `[user@]host` the daemon serves.
 fn dest_sidecar(sock: &Path) -> PathBuf {
     sock.with_extension("dest")
+}
+
+/// `<key>.spellings` beside `<key>.sock`: every typed `[user@]host` that
+/// led to this endpoint, one per line (posh#293), for `posh mux ls`.
+/// Best-effort and bounded: a missing file only drops the annotation.
+fn spellings_sidecar(sock: &Path) -> PathBuf {
+    sock.with_extension("spellings")
+}
+
+/// Most spellings kept per endpoint — the file is read on every `mux ls`.
+const MAX_SPELLINGS: usize = 16;
+
+/// Record `dest` as a spelling of the endpoint at `sock`, once.
+fn note_spelling(sock: &Path, dest: &str) {
+    let path = spellings_sidecar(sock);
+    let have = std::fs::read_to_string(&path).unwrap_or_default();
+    let lines: Vec<&str> = have.lines().collect();
+    if lines.contains(&dest) || lines.len() >= MAX_SPELLINGS {
+        return;
+    }
+    use std::io::Write as _;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{dest}");
+    }
+}
+
+/// The ` name=<canonical> spellings=<a>,<b>` tail a `mux ls` line carries
+/// for an endpoint opened under a canonical key; empty for an old-key
+/// endpoint (no sidecars), whose line is unchanged.
+fn ls_annotation(sock: &Path) -> String {
+    let spellings: Vec<String> = std::fs::read_to_string(spellings_sidecar(sock))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.is_empty() && !l.contains(char::is_whitespace) && !l.contains('='))
+        .map(str::to_string)
+        .collect();
+    if spellings.is_empty() {
+        return String::new();
+    }
+    let name = std::fs::read_to_string(dest_sidecar(sock))
+        .ok()
+        .and_then(|d| endpoint_name::lookup_cached(d.trim()))
+        .map(|c| format!(" name={}", c.display()))
+        .unwrap_or_default();
+    format!("{name} spellings={}", spellings.join(","))
 }
 
 /// FDR 0016: the destinations (`[user@]host`, as typed) of every LIVE mux
@@ -3868,10 +3946,19 @@ fn live_keys_for_dest(dir: &Path, dest: &str) -> Vec<String> {
             let Ok(served) = std::fs::read_to_string(dest_sidecar(&sock)) else {
                 return false;
             };
-            let (s_user, s_host) = split_dest(served.trim());
-            s_user == user
-                && s_host.eq_ignore_ascii_case(host)
-                && UnixStream::connect(&sock).is_ok()
+            let served = served.trim();
+            let (s_user, s_host) = split_dest(served);
+            // Typed match first (no lookups); else the same canonical
+            // identity (posh#293): another spelling of the same machine.
+            let same = (s_user == user && s_host.eq_ignore_ascii_case(host))
+                || match (
+                    endpoint_name::lookup_cached(dest),
+                    endpoint_name::lookup_cached(served),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => false,
+                };
+            same && UnixStream::connect(&sock).is_ok()
         })
         .collect();
     keys.sort();
@@ -5201,6 +5288,59 @@ mod tests {
             dest_key(Some("me"), "example.com", Family::Inet, Some("60000:61000")),
             dest_key(Some("me"), "example.com", Family::Inet, Some("60000:61000")),
         );
+    }
+
+    fn canon_of(user: &str, host: &str, port: u16, extra: &str) -> endpoint_name::Canon {
+        let dump = format!("user {user}\nhostname {host}\nport {port}\n{extra}");
+        endpoint_name::canonicalize(&endpoint_name::parse_ssh_g(&dump), Some(host)).unwrap()
+    }
+
+    #[test]
+    fn endpoint_key_shares_one_key_across_spellings_and_splits_on_difference() {
+        let key = |c: Option<&endpoint_name::Canon>, typed: &str| {
+            endpoint_key_from(typed, c, Family::Auto, None)
+        };
+        let short = canon_of("me", "box.example.net", 22, "");
+        let full = canon_of("me", "Box.Example.Net", 22, "");
+        assert_eq!(key(Some(&short), "box"), key(Some(&full), "me@box.example.net"));
+        assert_ne!(
+            key(Some(&short), "box"),
+            key(Some(&canon_of("you", "box.example.net", 22, "")), "box")
+        );
+        assert_ne!(
+            key(Some(&short), "box"),
+            key(Some(&canon_of("me", "box.example.net", 2222, "")), "box")
+        );
+        assert_ne!(
+            key(Some(&short), "box"),
+            key(
+                Some(&canon_of("me", "box.example.net", 22, "proxyjump bastion\n")),
+                "box"
+            )
+        );
+        // Doubt: no identity ⇒ today's key, byte for byte.
+        assert_eq!(
+            key(None, "me@Box"),
+            dest_key(Some("me"), "Box", Family::Auto, None)
+        );
+        assert_eq!(key(None, "box"), dest_key(None, "box", Family::Auto, None));
+    }
+
+    #[test]
+    fn spellings_are_recorded_once_and_listed_and_an_old_key_endpoint_has_none() {
+        let dir = temp_base();
+        let sock = mux_socket_path_in(&dir, "k");
+        assert_eq!(ls_annotation(&sock), "", "no sidecar ⇒ the line is unchanged");
+        note_spelling(&sock, "box");
+        note_spelling(&sock, "me@box.example.net");
+        note_spelling(&sock, "box");
+        let seen = std::fs::read_to_string(spellings_sidecar(&sock)).unwrap();
+        assert_eq!(seen, "box\nme@box.example.net\n");
+        assert!(ls_annotation(&sock).ends_with("spellings=box,me@box.example.net"));
+        for i in 0..40 {
+            note_spelling(&sock, &format!("h{i}"));
+        }
+        assert!(std::fs::read_to_string(spellings_sidecar(&sock)).unwrap().lines().count() <= MAX_SPELLINGS);
     }
 
     #[test]

@@ -721,6 +721,26 @@ _POSH_MUX_
 	per-connection forwarding. TCP port forwarding (*-L*) has no such
 	fallback: it rides the endpoint only.
 
+	One endpoint serves one machine, however it is spelled (posh#293).
+	Before the endpoint is keyed, *ssh -G* gives the effective user, host
+	name and port, and the system resolver gives the host name's canonical
+	(fully qualified) name — no addresses are compared. The key is the user,
+	the fully qualified name and the port, plus a short digest of the ssh
+	settings that change where or how the connection goes: *ProxyJump*,
+	*ProxyCommand*, *IdentityFile*, *IdentityAgent*, *IdentitiesOnly*,
+	*CertificateFile* and *HostKeyAlias*. So _box_ and _box.example.net_
+	share one endpoint, while another user, another port, or two ssh
+	aliases of one machine with different proxy or identity settings get
+	their own. Doubt splits: if *ssh -G* or the resolver gives no answer
+	within one second (or *ssh* is not on PATH), the key is made from the
+	name as typed, exactly as before, and a wrong split only costs a second
+	connection. An endpoint started under an older key keeps serving its
+	windows; it is simply not found by the new spelling. *mux ls* shows each
+	endpoint's canonical name (_name=_) and the spellings that led to it
+	(_spellings=_). The lookups add about 25 ms to an open on a networked
+	host (measured with *just debug-endpoint-name-time*), once per
+	invocation.
+
 	While the endpoint owns forwarding, the session bootstrap still hands
 	the new session _SSH_AUTH_SOCK=<base>/agent/sock_ (the stable path the
 	endpoint claims, valid across endpoint respawns and wire reconnects)
