@@ -505,7 +505,7 @@ pub(crate) fn run(
     //    server against a FRESH `posh attach` client of the same daemon, reusing
     //    the already-peered `conn`. No flag day — either daemon works.
     match first_daemon_record(&mut link, &mut conn, channels)? {
-        FirstRecord::Frame(frame) => relay_loop(
+        FirstRecord::Frame(frame) => relay_loop_timed(
             conn,
             link,
             (rows, cols),
@@ -514,6 +514,7 @@ pub(crate) fn run(
             channels,
             content,
             &mut switch_connector,
+            crate::remote::server::timeout_env("POSH_SERVER_NETWORK_TMOUT") * 1000,
         ),
         FirstRecord::Output => {
             drop(link); // shed the dead frame-client before the fresh attach
@@ -753,12 +754,37 @@ fn switch_connector(group: &str, session: &str) -> Result<UnixStream> {
     session::connect_or_create(&cfg, session, None, caps::SessionKind::Named)
 }
 
+/// [`relay_loop_timed`] with the network timeout off, for the drives that
+/// do not test it.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)] // mirrors relay_loop_timed minus the timeout
+fn relay_loop(
+    conn: Connection,
+    link: DaemonLink,
+    client_size: (u16, u16),
+    agent: Option<AgentEndpoint>,
+    first_frame: Option<ServerFrame>,
+    enveloped: bool,
+    content: Vec<Cap>,
+    connect_switch: &mut dyn FnMut(&str, &str) -> Result<UnixStream>,
+) -> Result<()> {
+    relay_loop_timed(
+        conn, link, client_size, agent, first_frame, enveloped, content, connect_switch, 0,
+    )
+}
+
 /// The relay poll loop (a substituted `server_loop`: the daemon socket fd
 /// replaces the PTY fd, and there is no `Terminal`/`FrameProducer`/`Overlay`).
 /// Forwards the daemon `ServerFrame` stream out to the UDP client and the client's
 /// input/resize/frame-acks back to the daemon.
+///
+/// `network_tmout_ms` is POSH_SERVER_NETWORK_TMOUT in ms (0 = never, the
+/// default): the relay ends after that long without an authentic client
+/// datagram, as `server_loop` does (posh#295). Ending drops the daemon link,
+/// which the daemon reads as a detach — the session goes on and can be
+/// attached again.
 #[allow(clippy::too_many_arguments)] // the connector seam tipped it to 8; same precedent as forward_daemon_frame
-fn relay_loop(
+fn relay_loop_timed(
     mut conn: Connection,
     link: DaemonLink,
     mut client_size: (u16, u16),
@@ -775,6 +801,7 @@ fn relay_loop(
     // session daemon's stream (production: `connect_or_create`). A seam so
     // the in-process drive can hand the relay a socketpair for the target.
     connect_switch: &mut dyn FnMut(&str, &str) -> Result<UnixStream>,
+    network_tmout_ms: u64,
 ) -> Result<()> {
     let mut fragmenter = Fragmenter::new();
     let mut assembly = FragmentAssembly::new();
@@ -908,9 +935,16 @@ fn relay_loop(
                 deadline = deadline.min(last_agent_send + SEND_INTERVAL_MIN);
             }
             // Wake when the next pending echo ack matures, so a static screen
-            // still delivers the ack the client's predictions wait on.
-            if let Some(wait) = echo.wait_time(now) {
-                deadline = deadline.min(now + wait);
+            // still delivers the ack the client's predictions wait on. NOT
+            // while a frame is held: `echo.update` is skipped then (below), so
+            // a due entry would stay due and make this wait 0 on every
+            // iteration — a spin until the client acks, for ever if it has
+            // vanished (posh#295). The held frame's RTO wakes the loop, and
+            // the entry matures the iteration after the ack.
+            if !leg.held.is_held() {
+                if let Some(wait) = echo.wait_time(now) {
+                    deadline = deadline.min(now + wait);
+                }
             }
             // RFC 0011 §5: wake in time for the agent mux's fresh sends and
             // RTO retransmissions even with no fd activity.
@@ -955,6 +989,13 @@ fn relay_loop(
             Err(e) => return Err(e.into()),
         }
         let now = util::now_ms();
+        if network_tmout_ms > 0 && now.saturating_sub(last_heard) >= network_tmout_ms {
+            util::log_write(
+                "info",
+                "relay ending: POSH_SERVER_NETWORK_TMOUT elapsed without a client datagram",
+            );
+            return Ok(());
+        }
         // Mature the echo ack FIRST, so everything sent this iteration (a
         // forwarded frame, an empty) carries it; if it advanced and no frame
         // carries it, an empty ack goes out below — the client's predictions
@@ -2066,6 +2107,166 @@ mod tests {
         ipc::append_frame(&mut rec, Tag::Frame, &bytes);
         util::write_all_retry(daemon_end.as_raw_fd(), &rec, 1000).unwrap();
         // Lossy: NO self-ack. The base advances only on the relay's FrameAck.
+    }
+
+    /// A relay over a fresh loopback pair and daemon socketpair, running
+    /// `relay_loop_timed` in a thread that reports `(ended cleanly, polls)`.
+    /// The client has made first contact (so the peer is known) and then
+    /// says nothing.
+    fn idle_relay(
+        network_tmout_ms: u64,
+    ) -> (
+        std::thread::JoinHandle<(bool, u64)>,
+        UnixStream,
+        crate::remote::datagram::Connection,
+    ) {
+        let (rows, cols) = (24u16, 80u16);
+        let key = Key::random();
+        let (relay_conn, port) = Connection::server((62700, 62799), &key, Family::Inet).unwrap();
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut client_conn = Connection::client(addr, &key).unwrap();
+        let (relay_end, daemon_end) = UnixStream::pair().unwrap();
+        relay_end.set_nonblocking(true).unwrap();
+        daemon_end.set_nonblocking(true).unwrap();
+        let link = DaemonLink {
+            stream: relay_end,
+            read: FrameBuffer::new(),
+            write: Vec::new(),
+            frame_offset: 0,
+        };
+        let relay = std::thread::spawn(move || {
+            let mut no_switch = no_switch;
+            let r = relay_loop_timed(
+                relay_conn,
+                link,
+                (rows, cols),
+                None,
+                None,
+                false,
+                Vec::new(),
+                &mut no_switch,
+                network_tmout_ms,
+            );
+            (r.is_ok(), util::poll_calls_on_this_thread())
+        });
+        let msg = ClientMessage {
+            flags: 0,
+            caps: caps::own_table(&[]),
+            acked_frame: 0,
+            rows,
+            cols,
+            input_base: 0,
+            input: Vec::new(),
+        };
+        let mut fragmenter = Fragmenter::new();
+        for frag in fragmenter.make_fragments(&msg.encode(), sync::FRAGMENT_CONTENTS_MAX) {
+            client_conn.send(&frag.to_bytes()).unwrap();
+        }
+        (relay, daemon_end, client_conn)
+    }
+
+    /// posh#295 guard: a relay with no traffic wakes a few times a second.
+    #[test]
+    fn an_idle_relay_wakes_only_a_few_times_a_second() {
+        let (relay, daemon_end, _client) = idle_relay(0);
+        std::thread::sleep(Duration::from_millis(2000));
+        drop(daemon_end);
+        let (ok, polls) = relay.join().unwrap();
+        assert!(ok);
+        assert!(polls < 40, "an idle relay woke {polls} times in ~2 s (posh#295)");
+    }
+
+    /// posh#295: with POSH_SERVER_NETWORK_TMOUT set the relay ends after
+    /// that long without a client datagram, leaving the daemon link to be
+    /// closed (a detach: the session goes on); unset, it waits (the spin
+    /// test above holds one for 1.6 s with the daemon still open).
+    #[test]
+    fn a_relay_ends_after_the_network_timeout_without_a_datagram() {
+        let (relay, daemon_end, _client) = idle_relay(1000);
+        let started = now_ms();
+        while !relay.is_finished() && now_ms() < started + 10_000 {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(relay.is_finished(), "the relay must end by itself");
+        let waited = now_ms() - started;
+        assert!(
+            (900..4000).contains(&waited),
+            "ended after {waited} ms, expected about the 1000 ms timeout"
+        );
+        let (ok, _) = relay.join().unwrap();
+        assert!(ok, "a timed-out relay ends cleanly");
+        drop(daemon_end);
+    }
+
+    /// posh#295: a relay holding a frame its client never acks, after the
+    /// client typed once and then vanished, must idle on its RTO and
+    /// heartbeat, not spin. The echo ack cannot mature while a frame is held
+    /// (`echo.update` is skipped), so its already-due wait must not feed the
+    /// poll deadline either, or poll returns at once, forever.
+    #[test]
+    fn relay_with_a_held_frame_and_a_vanished_client_does_not_spin() {
+        let (rows, cols) = (24u16, 80u16);
+        let key = Key::random();
+        let (relay_conn, port) = Connection::server((62700, 62799), &key, Family::Inet).unwrap();
+        let addr = format!("127.0.0.1:{port}").parse().unwrap();
+        let mut client_conn = Connection::client(addr, &key).unwrap();
+
+        let (relay_end, daemon_end) = UnixStream::pair().unwrap();
+        relay_end.set_nonblocking(true).unwrap();
+        daemon_end.set_nonblocking(true).unwrap();
+        let link = DaemonLink {
+            stream: relay_end,
+            read: FrameBuffer::new(),
+            write: Vec::new(),
+            frame_offset: 0,
+        };
+        let relay = std::thread::spawn(move || {
+            let mut no_switch = no_switch;
+            let r = relay_loop(
+                relay_conn,
+                link,
+                (rows, cols),
+                None,
+                None,
+                false,
+                Vec::new(),
+                &mut no_switch,
+            );
+            (r.is_ok(), util::poll_calls_on_this_thread())
+        });
+
+        // The daemon's frame: the relay forwards and HOLDS it (never acked).
+        let mut dterm = Terminal::with_scrollback(rows, cols, 1000);
+        fill_screen(&mut dterm);
+        let mut dprod = FrameProducer::new(rows, cols);
+        write_daemon_frame(&daemon_end, &mut dprod, &dterm);
+        std::thread::sleep(Duration::from_millis(100));
+
+        // The client types once (acking nothing), then goes silent.
+        let mut outbox = InputOutbox::new();
+        outbox.push(b"x");
+        let msg = ClientMessage {
+            flags: 0,
+            caps: caps::own_table(&[]),
+            acked_frame: 0,
+            rows,
+            cols,
+            input_base: outbox.base(),
+            input: outbox.pending().to_vec(),
+        };
+        let mut fragmenter = Fragmenter::new();
+        for frag in fragmenter.make_fragments(&msg.encode(), sync::FRAGMENT_CONTENTS_MAX) {
+            client_conn.send(&frag.to_bytes()).unwrap();
+        }
+
+        std::thread::sleep(Duration::from_millis(1500));
+        drop(daemon_end); // the daemon closes: the relay returns
+        let (ok, polls) = relay.join().unwrap();
+        assert!(ok, "the relay ends cleanly when the daemon closes");
+        assert!(
+            polls < 200,
+            "an idle relay woke {polls} times in ~1.6 s: it is spinning (posh#295)"
+        );
     }
 
     /// The Task 3.1a acceptance property. Drives the real `relay_loop` in a

@@ -152,7 +152,10 @@ _POSH_SERVER_NETWORK_TMOUT_
 	Exit after this many seconds with no datagram from the client
 	(0 = never, the default). The mosh _MOSH_SERVER_NETWORK_TMOUT_
 	analog. A live client is otherwise waited for indefinitely so a
-	roaming session survives long disconnections.
+	roaming session survives long disconnections. This holds for the
+	relay form (a server attached to a durable session) as well: it
+	ends, the session itself keeps running, and it can be attached
+	again (posh#295).
 
 _POSH_SERVER_SIGNAL_TMOUT_
 	On *SIGUSR1*, exit if the client has been silent for this many

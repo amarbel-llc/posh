@@ -59,7 +59,7 @@ const WEDGE_STUCK_MS: u64 = 1000;
 
 /// POSH_SERVER_NETWORK_TMOUT / POSH_SERVER_SIGNAL_TMOUT, in seconds
 /// (0 = disabled), as mosh's MOSH_SERVER_*_TMOUT.
-fn timeout_env(name: &str) -> u64 {
+pub(crate) fn timeout_env(name: &str) -> u64 {
     match std::env::var(name) {
         Ok(v) if !v.is_empty() => match v.parse::<i64>() {
             Ok(n) if n >= 0 => n as u64,
@@ -603,8 +603,13 @@ pub(crate) fn mux_peer_loop_with(
                     deadline = deadline.min((b.last_retx + conn.rto()).max(now));
                 }
                 deadline = deadline.min((b.last_send + HEARTBEAT_INTERVAL).max(now));
-                if let Some(wait) = b.echo.wait_time(now) {
-                    deadline = deadline.min(now + wait);
+                // Not while a frame is held: the echo ack does not mature
+                // then (`echo.update` is gated on it), so a due entry would
+                // make this wait 0 on every iteration (posh#295).
+                if !b.daemon.held.is_held() {
+                    if let Some(wait) = b.echo.wait_time(now) {
+                        deadline = deadline.min(now + wait);
+                    }
                 }
             }
         }

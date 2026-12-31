@@ -236,9 +236,25 @@ pub fn pollfd(fd: RawFd, events: i16) -> libc::pollfd {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// poll(2) calls made by this thread: the idle-wakeup guard's counter
+    /// (posh#295). Test-only, so production polls carry no bookkeeping.
+    static POLL_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many times this thread has called [`poll`] (test builds only): an
+/// idle event loop must wake a few times a second, not spin (posh#295).
+#[cfg(test)]
+pub fn poll_calls_on_this_thread() -> u64 {
+    POLL_CALLS.with(|c| c.get())
+}
+
 /// Thin poll(2) wrapper. EINTR is surfaced as ErrorKind::Interrupted so event
 /// loops can re-check their signal flags.
 pub fn poll(fds: &mut [libc::pollfd], timeout_ms: i32) -> std::io::Result<usize> {
+    #[cfg(test)]
+    POLL_CALLS.with(|c| c.set(c.get() + 1));
     // SAFETY: pointer and length come from the same live slice.
     let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
     if rc < 0 {
